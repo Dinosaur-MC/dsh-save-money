@@ -19,8 +19,45 @@ const require = createRequire(import.meta.url)
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const plugin = await import('../plugin/index.js')
 
-/** Minimal Cordis-like context: tools + webServer + timer + effect() capture. */
+/** Stateful ConfigEditor mock: entries() -> one own row, edit() writes the next config. */
+function makeMockEditor(options = {}) {
+  const initial = options.config ? JSON.parse(JSON.stringify(options.config)) : {}
+  const row = {
+    options: {
+      id: options.id === undefined ? 'save-money' : options.id,
+      name: options.name === undefined ? 'dsh-save-money' : options.name,
+      config: initial,
+    },
+    fiber: { state: 2 },
+  }
+  const editor = {
+    documentPath: options.documentPath || 'F:/fake-profiles/desktop/cordis.patch.yml',
+    rows: options.rows || [row],
+    editCalls: [],
+    failNext: null,
+    stored: null,
+    entries() { return this.rows },
+    async edit(entry, change) {
+      this.editCalls.push(entry)
+      if (this.failNext) {
+        const e = this.failNext
+        this.failNext = null
+        throw e
+      }
+      const current = JSON.parse(JSON.stringify(entry.options.config || {}))
+      const inherited = {}
+      const next = change(current, inherited)
+      entry.options.config = JSON.parse(JSON.stringify(next))
+      this.stored = JSON.parse(JSON.stringify(next))
+      return undefined
+    },
+  }
+  return { editor, row }
+}
+
+/** Minimal Cordis-like context: tools + webServer + timer + optional configEditor + effect() capture. */
 function makeCtx(overrides = {}) {
+  const defaultEditor = makeMockEditor().editor
   const tools = {
     registered: [],
     register(tool) {
@@ -51,7 +88,8 @@ function makeCtx(overrides = {}) {
     get(name) {
       if (name === 'tools') return tools
       if (name === 'webServer') return webServer
-      return overrides[name] // fs / sessions / agents / sandboxPolicy…
+      if (name === 'configEditor' && overrides.configEditor === undefined) return defaultEditor
+      return overrides[name] // fs / sessions / agents / sandboxPolicy / configEditor…
     },
     on() { return () => {} },
     effect(fn) {
@@ -66,7 +104,7 @@ function makeCtx(overrides = {}) {
     timer: timerSvc,
     ...overrides.ctx,
   }
-  return { ctx, tools, routes, timers }
+  return { ctx, tools, routes, timers, editor: overrides.configEditor === undefined ? defaultEditor : overrides.configEditor }
 }
 
 /**
@@ -86,13 +124,17 @@ test('official apply: registers HTTP routes via ctx.inject when webServer arrive
   }
   await plugin.apply(ctx)
   assert.equal(routes.length, 0, 'no routes before webServer exists')
-  // Two inject registrations: webServer routes + the fs fallback (config load)
-  assert.equal(ctx._injected.length, 2)
+  // Optional-service inject registrations: webServer routes + configEditor + fs.
+  assert.equal(ctx._injected.length, 3)
   const wsInject = ctx._injected.find((i) => i.deps.includes('webServer'))
   const fsInject = ctx._injected.find((i) => i.deps.includes('fs'))
+  const ceInject = ctx._injected.find((i) => i.deps.includes('configEditor'))
   assert.ok(wsInject, 'webServer inject registered')
-  assert.ok(fsInject, 'fs inject registered (late-fs config load fallback)')
+  assert.ok(fsInject, 'fs inject registered (late-fs balance history fallback)')
+  assert.ok(ceInject, 'configEditor optional inject registered')
   assert.deepEqual(wsInject.deps, ['webServer'])
+  assert.deepEqual(ceInject.deps, ['configEditor'])
+  assert.equal(plugin.inject.includes('configEditor'), false, 'configEditor is optional, not in main inject')
   // Now the webServer service appears (late activation) — run the inject callback
   const registered = []
   lateWebServer = {
@@ -117,8 +159,79 @@ test('official apply: registers HTTP routes via ctx.inject when webServer arrive
 
 test('official module exports name / inject / apply', () => {
   assert.equal(plugin.name, 'dsh-save-money')
-  assert.deepEqual(plugin.inject, ['timer'])
+  assert.deepEqual(plugin.inject, [])
   assert.equal(typeof plugin.apply, 'function')
+})
+
+test('official module exports a volatile Config schema and ships its runtime file', () => {
+  assert.equal(typeof plugin.Config, 'function')
+  const keys = Object.keys(plugin.Config.dict)
+  assert.ok(keys.includes('enabled'))
+  assert.ok(keys.includes('windows'))
+  for (const key of keys) {
+    assert.equal(plugin.Config.dict[key].meta.volatile, true, key + ' must be volatile')
+  }
+  const pkg = JSON.parse(readFileSync(join(root, 'plugin', 'package.json'), 'utf8'))
+  assert.ok(pkg.files.includes('schema.js'))
+  assert.equal(pkg.dependencies['@deepseek-ai/schemastery'], '^3.21.0')
+  const schemaJs = readFileSync(join(root, 'plugin', 'schema.js'), 'utf8')
+  assert.match(schemaJs, /export const Config = Schema\.object\(/)
+})
+
+test('official apply: volatile loader event updates live config without re-applying', async () => {
+  const { ctx, routes } = makeCtx()
+  const listeners = []
+  ctx.on = (event, fn) => {
+    if (event === 'loader/volatile-update') listeners.push(fn)
+    return () => {}
+  }
+  const live = plugin.Config({ enabled: false, showBalance: false })
+  await plugin.apply(ctx, live)
+  const handler = routes[0].handler
+  const getStatus = async () => {
+    let written
+    const res = {
+      writeHead(code, headers) { this.code = code; this.headers = headers },
+      end(body) { written = body },
+    }
+    await handler({ method: 'GET', url: '/save-money/status' }, res)
+    assert.equal(res.code, 200)
+    return JSON.parse(written)
+  }
+  const before = await getStatus()
+  assert.equal(before.configVolatile, true)
+  assert.equal(typeof before.instanceId, 'string')
+  assert.equal(before.enabled, false)
+  assert.equal(listeners.length, 1, 'listener registered on the plugin context')
+  const next = plugin.Config({ enabled: true, showBalance: true })
+  live.enabled = next.enabled
+  live.showBalance = next.showBalance
+  listeners[0]()
+  const after = await getStatus()
+  assert.equal(after.enabled, true)
+  assert.equal(after.config.showBalance, true)
+  assert.equal(after.instanceId, before.instanceId, 'same apply instance after volatile update')
+})
+
+test('official apply: resolves DSH 0.4 std:timer service key', async () => {
+  const { ctx, tools, routes, timers } = makeCtx()
+  const stdTimer = {
+    interval(fn, ms) {
+      timers.push({ fn, ms, kind: 'interval' })
+      return () => {}
+    },
+    timeout(fn, ms) {
+      timers.push({ fn, ms, kind: 'timeout' })
+      return () => {}
+    },
+  }
+  ctx.timer = undefined
+  const baseGet = ctx.get.bind(ctx)
+  ctx.get = (name) => (name === 'std:timer' ? stdTimer : baseGet(name))
+  await plugin.apply(ctx)
+  assert.equal(tools.registered.length, 4)
+  assert.equal(routes.length, 1)
+  assert.ok(timers.some((t) => t.kind === 'timeout' && t.ms === 100))
 })
 
 test('official apply: registers 4 tools through ctx.tools and the webServer route', async () => {
@@ -154,8 +267,10 @@ test('official apply: HTTP status endpoint returns the plugin status JSON', asyn
   assert.ok(body.config)
 })
 
-test('official apply: HTTP configure endpoint applies a patch and persists nothing without fs', async () => {
-  const { ctx, routes } = makeCtx()
+test('official apply: HTTP configure endpoint applies a patch through configEditor (no fs writes)', async () => {
+  const { ctx, routes, editor } = makeCtx()
+  const writes = []
+  ctx.get = ((orig) => (name) => name === 'fs' ? { writeText: (...a) => { writes.push(a) } } : orig(name))(ctx.get.bind(ctx))
   await plugin.apply(ctx)
   const handler = routes[0].handler
   // Simulate an async-iterable request body
@@ -177,6 +292,8 @@ test('official apply: HTTP configure endpoint applies a patch and persists nothi
   assert.equal(body.ok, true)
   assert.equal(body.config.enabled, true)
   assert.equal(body.config.lang, 'en')
+  assert.equal(editor.editCalls.length, 1, 'saved through configEditor.edit')
+  assert.equal(writes.length, 0, 'config never touches fs')
 })
 
 test('official apply: unknown path returns 404 JSON', async () => {
@@ -205,7 +322,8 @@ test('official client bundle: plugin/client.js is a __ModuleLoader__ factory exp
 
 test('official bundle manifest: package.json declares dsh.client + exports["./client"]', () => {
   const pkg = JSON.parse(readFileSync(join(root, 'plugin', 'package.json'), 'utf8'))
-  assert.equal(pkg.version, '1.4.4')
+  const rootPkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  assert.equal(pkg.version, rootPkg.version)
   assert.equal(pkg.exports['./client'], './client.js')
   assert.equal(pkg.dsh.client.platform, 'web')
   assert.ok(pkg.files.includes('client.js'))
@@ -314,36 +432,17 @@ function makeMemFs(files = {}) {
       }
       return files[k]
     },
-    async writeText(t, content, expected, signal, policy) {
-      writes.push({ path: String(t.targetKey || t.path), policy })
+    async writeText(t, content, options, signal, policy) {
+      writes.push({ path: String(t.targetKey || t.path), options, signal, policy })
       files[String(t.targetKey || t.path)] = content
+      return { ok: true }
+    },
+    async writeBytes(t, data, options, signal, policy) {
+      writes.push({ path: String(t.targetKey || t.path), options, signal, policy, bytes: data })
       return { ok: true }
     },
     processPath(t) { return String(t.targetKey || t.path) },
   }
-}
-
-/** Run one captured boot timeout (the 100ms loadConfig) and settle it. */
-function fireBootTimeout(ctx) {
-  const boot = (ctx.timer._timers || []).find((t) => t.kind === 'timeout')
-  assert.ok(boot, 'a boot timeout was registered')
-  boot.fn()
-}
-
-/** Apply with the given fs/sessions/sandboxPolicy overrides and return the
- * captured HTTP handler plus the raw ctx (for firing the boot timer). */
-async function applyWithConfig({ fs, sessionsCwds = [], harnessRoot }) {
-  const overrides = {
-    fs,
-    sessions: { list: () => sessionsCwds.map((c) => ({ id: 's', meta: { cwd: c } })), get: () => undefined },
-    agents: { currentInitiator: () => undefined, list: () => [] },
-    goals: { get: () => undefined },
-    sandboxPolicy: { workspaceRoot: harnessRoot },
-  }
-  const { ctx, routes } = makeCtx(overrides)
-  await plugin.apply(ctx)
-  assert.equal(routes.length, 1)
-  return { ctx, handler: routes[0].handler }
 }
 
 /** GET /save-money/status and parse it. */
@@ -372,9 +471,30 @@ async function configure(handler, patch) {
   return JSON.parse(res._body)
 }
 
-test('config resolution: pointer file in ~/.dsh pins the location across restarts', async () => {
-  // Simulate a previous run that persisted the config to /repo-a: the pointer
-  // file records it. Even when NO session cwd matches, the pointer must win.
+test('config: apply(ctx, row config) reads the Loader row config', async () => {
+  const { ctx, routes } = makeCtx()
+  await plugin.apply(ctx, {
+    enabled: true,
+    lang: 'en',
+    timezone: 'Asia/Tokyo',
+    activeDays: [6, 7],
+    modelApply: { 'other-pro': true },
+  })
+  const st = await getStatus(routes[0].handler)
+  assert.equal(st.enabled, true, 'row config enabled is applied')
+  assert.equal(st.configLoaded, true)
+  assert.equal(st.config.lang, 'en')
+  assert.equal(st.config.timezone, 'Asia/Tokyo')
+  assert.deepEqual(st.config.activeDays, [6, 7])
+  assert.equal(st.config.modelApply['other-pro'], true)
+  assert.equal(st.config.modelApply['official-flash'], true, 'missing tiers keep defaults')
+  assert.equal(st.configPath, 'F:/fake-profiles/desktop/cordis.patch.yml')
+  assert.equal(st.configDir, 'F:/fake-profiles/desktop')
+  assert.equal(st.configEditorAvailable, true)
+  assert.equal(st.workspaceRoot, undefined, 'workspace JSON resolution fields are gone')
+})
+
+test('config: legacy JSON/pointer files are ignored and never written', async () => {
   const repoA = join(process.cwd(), '..', 'repo-a')
   const home = join(process.cwd(), '..', 'fake-dsh-home')
   const files = {}
@@ -384,133 +504,109 @@ test('config resolution: pointer file in ~/.dsh pins the location across restart
   const oldHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    const { ctx, handler } = await applyWithConfig({
-      fs: mem,
-      sessionsCwds: [], // no repo session at all — only the pointer can find it
-      harnessRoot: join(process.cwd(), '..', 'deepseek-harness'),
-    })
-    fireBootTimeout(ctx) // loadConfig runs → resolves via the pointer
-    await new Promise((r) => setTimeout(r, 20))
-    const st = await getStatus(handler)
-    assert.equal(st.workspaceRoot, repoA, 'pointer pins the config dir')
-    assert.equal(st.configLoaded, true, 'config was loaded')
-    assert.equal(st.config.lang, 'en', 'loaded the pointer-targeted config')
-  } finally {
-    if (oldHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = oldHome
-  }
-})
-
-test('config resolution: a session cwd matching the repo basename wins without a pointer', async () => {
-  const repo = join(process.cwd(), '..', 'dsh-save-money') // basename matches
-  const files = {}
-  files[join(repo, 'save-money.config.json')] = JSON.stringify({ enabled: false, lang: 'zh' })
-  const mem = makeMemFs(files)
-  const oldHome = process.env.DSH_HOME
-  delete process.env.DSH_HOME // no pointer available
-  try {
-    const { ctx, handler } = await applyWithConfig({
-      fs: mem,
-      sessionsCwds: [join(process.cwd(), '..', 'deepseek-harness'), repo],
-      harnessRoot: join(process.cwd(), '..', 'deepseek-harness'),
-    })
-    fireBootTimeout(ctx)
-    await new Promise((r) => setTimeout(r, 20))
-    const st = await getStatus(handler)
-    assert.equal(st.workspaceRoot, repo, 'session cwd resolves the repo')
-    assert.equal(st.configLoaded, true)
-    assert.equal(st.config.lang, 'zh')
-  } finally {
-    if (oldHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = oldHome
-  }
-})
-
-test('config resolution: fresh install (no config anywhere) still persists to a repo-named candidate', async () => {
-  // README quick-install layout: harness at <parent>/deepseek-harness, repo at
-  // <parent>/dsh-save-money. No config exists yet anywhere.
-  const parent = join(process.cwd(), '..')
-  const repo = join(parent, 'dsh-save-money')
-  const mem = makeMemFs({}) // empty disk
-  const oldHome = process.env.DSH_HOME
-  delete process.env.DSH_HOME
-  try {
-    const { ctx, handler } = await applyWithConfig({
-      fs: mem,
-      sessionsCwds: [join(parent, 'deepseek-harness')], // only the harness dir session
-      harnessRoot: join(parent, 'deepseek-harness'),
-    })
-    // No boot-time config → status reports the default; then a configure writes
-    // the file and must pick the repo-named sibling candidate.
-    fireBootTimeout(ctx)
-    await new Promise((r) => setTimeout(r, 20))
-    const out = await configure(handler, { enabled: true })
+    const { ctx, routes, editor } = makeCtx({ fs: mem })
+    await plugin.apply(ctx) // no row config → defaults; old JSON must NOT be read
+    const st0 = await getStatus(routes[0].handler)
+    assert.equal(st0.enabled, false, 'old workspace JSON is ignored')
+    assert.equal(st0.config.lang, 'auto', 'old JSON lang is ignored')
+    assert.equal(st0.configPath, editor.documentPath, 'configPath is the profile patch, not workspace JSON')
+    const out = await configure(routes[0].handler, { enabled: true, lang: 'zh' })
     assert.equal(out.ok, true)
-    const wrote = mem.writes.find((w) => w.path.endsWith('save-money.config.json') && !w.path.includes('config-path'))
-    assert.ok(wrote, 'config was written; writes=' + JSON.stringify(mem.writes.map((w) => w.path)))
-    assert.ok(wrote.path.startsWith(repo), 'fresh install wrote next to the repo, got ' + wrote.path)
+    assert.equal(editor.editCalls.length, 1, 'save went through configEditor.edit')
+    assert.equal(mem.writes.length, 0, 'no config/pointer file is ever written through fs')
+    assert.equal(JSON.parse(files[join(repoA, 'save-money.config.json')]).enabled, true, 'legacy file untouched')
   } finally {
     if (oldHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = oldHome
   }
 })
 
-test('config resolution: late fs service (the second-machine bug) still loads config via ctx.inject', async () => {
-  // Regression: on some machines the save-money plugin row activates BEFORE the
-  // base bundle's fs-sandbox row, so a one-shot `ctx.get('fs')` captured at
-  // apply() time is undefined and the config never loads or persists. The host
-  // must (a) re-read fs on every use, and (b) wait via ctx.inject(['fs']) so a
-  // late fs is picked up as soon as it exists.
-  const repo = join(process.cwd(), '..', 'latefs-dsh-save-money') // basename must match the repo pattern
-  const files = {}
-  files[join(repo, 'save-money.config.json')] = JSON.stringify({ enabled: true, lang: 'ko' })
-  const mem = makeMemFs(files)
-  const oldHome = process.env.DSH_HOME
-  delete process.env.DSH_HOME // no pointer; resolution must find the session cwd
-  // fs is ABSENT during apply (not in overrides → makeCtx.get('fs') is
-  // undefined), then appears later — exactly the late-activation scenario.
-  const overrides = {
-    sessions: { list: () => [{ id: 's', meta: { cwd: repo } }], get: () => undefined },
-    agents: { currentInitiator: () => undefined, list: () => [] },
-    goals: { get: () => undefined },
-    sandboxPolicy: { workspaceRoot: join(process.cwd(), '..', 'deepseek-harness') },
+test('config: missing configEditor degrades safely (plugin still runs, configure rejects)', async () => {
+  const { ctx, routes } = makeCtx({ configEditor: null })
+  await plugin.apply(ctx, { enabled: true, lang: 'en' })
+  const st = await getStatus(routes[0].handler)
+  assert.equal(st.enabled, true, 'row config still works without configEditor')
+  assert.equal(st.configEditorAvailable, false)
+  assert.equal(st.configPath, null)
+  assert.equal(st.configDir, null)
+  const out = await configure(routes[0].handler, { enabled: false })
+  assert.equal(out.ok, false)
+  assert.match(out.error, /configEditor/)
+  const st2 = await getStatus(routes[0].handler)
+  assert.equal(st2.enabled, true, 'failed save does not mutate live config')
+})
+
+test('config: configure saves via configEditor and the reloaded apply reads the stored row config', async () => {
+  const { ctx, routes, editor } = makeCtx()
+  await plugin.apply(ctx)
+  const out = await configure(routes[0].handler, {
+    enabled: true,
+    timezone: 'Asia/Tokyo',
+    modelApply: { 'other-flash': true },
+    activeDays: [1, 2, 3],
+  })
+  assert.equal(out.ok, true)
+  assert.equal(out.config.enabled, true)
+  assert.equal(out.config.modelApply['other-flash'], true)
+  assert.equal(out.config.modelApply['official-pro'], true, 'modelApply merges per tier')
+  assert.deepEqual(out.config.activeDays, [1, 2, 3])
+  assert.deepEqual(editor.stored, out.config, 'full config persisted through configEditor.edit')
+  // Simulate the Loader reconcile/reload: a new instance receives the stored row config.
+  const next = makeCtx({ configEditor: editor })
+  await plugin.apply(next.ctx, editor.stored)
+  const st = await getStatus(next.routes[0].handler)
+  assert.equal(st.enabled, true)
+  assert.equal(st.config.timezone, 'Asia/Tokyo')
+  assert.equal(st.config.modelApply['other-flash'], true)
+  assert.deepEqual(st.config.activeDays, [1, 2, 3])
+  // A second configure on the reloaded instance still merges from the stored config.
+  const out2 = await configure(next.routes[0].handler, { lang: 'ja' })
+  assert.equal(out2.ok, true)
+  assert.equal(out2.config.lang, 'ja')
+  assert.equal(out2.config.modelApply['official-flash'], true)
+})
+
+test('config: a late configEditor service is picked up through optional ctx.inject', async () => {
+  const late = makeMockEditor().editor
+  const { ctx, routes } = makeCtx({ configEditor: null })
+  await plugin.apply(ctx, { enabled: true })
+  let st = await getStatus(routes[0].handler)
+  assert.equal(st.configEditorAvailable, false)
+  const ceInject = ctx._injected.find((i) => i.deps.includes('configEditor'))
+  assert.ok(ceInject)
+  late.rows[0].options.config = { enabled: true }
+  const sub = {
+    get: (name) => (name === 'configEditor' ? late : undefined),
+    effect(fn) { const r = fn(); if (typeof r === 'function') this._disposers.push(r) },
+    _disposers: [],
   }
-  const { ctx, routes } = makeCtx(overrides)
-  try {
-    await plugin.apply(ctx)
-    // No boot timer fired yet; fire it now — loadConfig finds no fs and skips.
-    const boot = (ctx.timer._timers || []).find((t) => t.kind === 'timeout')
-    assert.ok(boot, 'boot timeout registered')
-    boot.fn()
-    await new Promise((r) => setTimeout(r, 20))
-    // fs appears NOW (late activation) → the fs inject must trigger loadConfig.
-    const fsInject = ctx._injected.find((i) => i.deps.includes('fs'))
-    assert.ok(fsInject, 'fs inject registered')
-    const sub = {
-      get: (name) => (name === 'fs' ? mem : undefined),
-      effect(fn) {
-        const r = fn()
-        if (typeof r === 'function') this._disposers.push(r)
-      },
-      _disposers: [],
+  ceInject.callback(sub)
+  st = await getStatus(routes[0].handler)
+  assert.equal(st.configEditorAvailable, true)
+  assert.equal(st.configPath, late.documentPath)
+  const out = await configure(routes[0].handler, { lang: 'ko' })
+  assert.equal(out.ok, true)
+  assert.equal(out.config.lang, 'ko')
+  assert.equal(late.editCalls.length, 1)
+})
+
+test('config: configure still returns its result when the save triggers plugin dispose/reload', async () => {
+  const { ctx, routes, editor } = makeCtx()
+  await plugin.apply(ctx)
+  const original = editor.edit.bind(editor)
+  editor.edit = async (entry, change) => {
+    await original(entry, change)
+    // Simulate the Loader reconcile disposing the old plugin instance while
+    // the HTTP configure call is still awaiting its result.
+    for (const dispose of ctx._disposers.splice(0)) {
+      try { dispose() } catch (e) {}
     }
-    overrides.fs = mem // Cordis activates fs, so ctx.get('fs') now returns it
-    fsInject.callback(sub) // Cordis calls the inject callback when fs appears
-    await new Promise((r) => setTimeout(r, 20))
-    // Status must now report the config was loaded from the repo.
-    const res = {
-      writeHead(code, headers) { this.code = code; this.headers = headers },
-      end(body) { this._body = body },
-    }
-    await routes[0].handler({ method: 'GET', url: '/save-money/status' }, res)
-    const st = JSON.parse(res._body)
-    assert.equal(st.configLoaded, true, 'config loaded after fs appeared late')
-    assert.equal(st.workspaceRoot, repo, 'resolved the repo dir')
-    assert.equal(st.config.lang, 'ko')
-  } finally {
-    if (oldHome === undefined) delete process.env.DSH_HOME
-    else process.env.DSH_HOME = oldHome
   }
+  const out = await configure(routes[0].handler, { enabled: true, lang: 'en' })
+  assert.equal(out.ok, true, 'old handler still replies after reload')
+  assert.equal(out.config.enabled, true)
+  assert.equal(out.config.lang, 'en')
+  assert.equal(editor.stored.enabled, true)
 })
 
 // ---- v1.4.1-1.4.4 modelApply (per-tier save-money) host integration ----
@@ -738,6 +834,9 @@ test('persistence: the 5-min write throttle persists a recorded sample (regressi
     await new Promise((r) => setTimeout(r, 20))
     const writes = mem.writes.filter((w) => w.path.includes('balance.json'))
     assert.equal(writes.length, 1, 'the write throttle must persist the history')
+    assert.equal(writes[0].options && writes[0].options.createMode, 0o600, 'DSH 0.4.1 FsWriteOptions createMode 0o600 for private ~/.dsh file')
+    assert.equal(writes[0].signal, undefined)
+    assert.deepEqual(writes[0].policy, { mode: 'workspace-write', workspaceRoot: home }, 'sandboxPolicy semantics preserved')
     const data = JSON.parse(mem.files[join(home, 'dsh-save-money-balance.json')])
     assert.equal(data.keyId, keyFingerprint(key))
     assert.ok(Array.isArray(data.points) && data.points.length >= 1, 'at least the just-recorded sample is on disk')

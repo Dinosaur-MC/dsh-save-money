@@ -1,15 +1,16 @@
 /**
  * dsh-save-money — Config controller (single source of truth for settings).
  *
- * Owns the persisted settings: defaults, validation, load/persist to the
- * workspace file (save-money.config.json), the config-location resolver
- * (pointer file + candidate directories), and the applyConfig/snapshot pair.
- * Extracted from src/host.ts so the plugin body stays small and this module is
- * independently testable.
+ * Settings live in the active profile's patch YAML (the Loader row config).
+ * The Host plugin receives that row config through apply(ctx, config) and
+ * persists edits through DSH's optional configEditor service
+ * (ctx.configEditor.edit -> current profile's cordis.patch.yml, or the home
+ * patch when a home override owns the row). No workspace JSON file and no
+ * pointer file are read or written: profiles are isolated by construction.
  *
- * Inlined into the Host plugin body at build time (scripts/build.js) — same
- * mechanism as src/core.ts and src/balance-host.ts. It exports factories and
- * plain functions only; the apply() glue in host.ts calls createConfig().
+ * Extracted from src/host.ts so the validation/merge helpers are independently
+ * testable. Inlined into the Host plugin body at build time (scripts/build.js)
+ * — exports factories and plain functions only; host.ts calls createConfig().
  */
 
 /** Language choice: 'auto' follows the browser; the rest are explicit locales. */
@@ -42,7 +43,7 @@ export interface SaveMoneyConfig {
   activeDays: number[]
 }
 
-/** Defaults: official flash/pro apply (paused); other tiers exempt;
+/** Defaults: official flash/pro/vision apply (paused); other tiers exempt;
  * Mon–Fri active. */
 export const CONFIG_DEFAULTS: SaveMoneyConfig = {
   enabled: false,
@@ -74,15 +75,6 @@ export const LEGACY_APPLY_KEYS: Record<string, keyof ModelApply> = {
 /** All weekdays (ISO 1-7) for validation/UI. */
 export const ALL_WEEKDAYS = [1, 2, 3, 4, 5, 6, 7] as const
 
-export const CONFIG_FILE = 'save-money.config.json'
-export const POINTER_FILE = 'save-money-config-path.json'
-
-// Node/browser globals used by the config resolver — declared here so this
-// module type-checks standalone and the dynamic sandbox (no process globals)
-// never trips over them.
-declare const process: any
-declare const console: any
-
 // Pure time helpers inlined from src/core.ts at build time — the `import`
 // below keeps dist/config.js a runnable ESM module for the unit tests; the
 // inline pass strips the import line (scripts/build.js stripExports) so the
@@ -90,22 +82,10 @@ declare const console: any
 import { isValidTz, validateWindows } from './core.js'
 import type { TimeWindow } from './core.js'
 
-/**
- * Deferred services (read at call time, not captured once): the official
- * bundle can activate before fs/sessions/sandboxPolicy exist, and a late fs is
- * picked up the moment it registers. The host passes getters that re-read
- * ctx.get(name) each call.
- */
-export interface ConfigDeps {
-  getFs(): any
-  getSessions(): any
-  getAgents(): any
-  getSandboxPolicy(): any
-  /** Called after a config change that opens the gate (wake suspended waiters). */
-  onConfigOpened?: () => void
-}
+declare const console: any
+declare const process: any
 
-/** DSH user dir (~/.dsh): exists on Windows / macOS / Linux. */
+/** DSH user dir (~/.dsh): exists on Windows / macOS / Linux (balance history lives here). */
 export function dshHome(): string {
   try {
     const h = (typeof process !== 'undefined' && process && process.env)
@@ -115,333 +95,377 @@ export function dshHome(): string {
   } catch (e) { return '' }
 }
 
-/** Session working directory (any of the shapes DSH exposes). */
-function sessionCwdOf(s: any): string {
-  const c = s && (s.meta && s.meta.cwd || s.header && s.header.cwd || s.cwd)
-  return typeof c === 'string' ? c : ''
+/** Fresh deep copy of the defaults (never share mutable arrays/objects). */
+export function cloneDefaults(): SaveMoneyConfig {
+  return {
+    ...CONFIG_DEFAULTS,
+    windows: [],
+    modelApply: { ...CONFIG_DEFAULTS.modelApply },
+    activeDays: [...CONFIG_DEFAULTS.activeDays],
+  }
 }
 
-/** Read the pointer file (best-effort; '' when absent/unreadable). */
-async function readPointer(deps: ConfigDeps): Promise<string> {
-  const home = dshHome()
-  const fs = deps.getFs()
-  if (!home || !fs) return ''
-  try {
-    const target = await fs.resolve(POINTER_FILE, { cwd: home })
-    const text = await fs.readText(target)
-    const data = JSON.parse(text)
-    const p = data && typeof data.path === 'string' ? data.path : ''
-    return p.replace(/[\\/]+$/, '')
-  } catch (e) { return '' }
+function isVolatileRef(value: any): boolean {
+  return !!value && typeof value === 'object' && typeof value.get === 'function'
 }
 
-/** Record the last real config dir in ~/.dsh (best-effort; never throws). */
-async function writePointer(deps: ConfigDeps, dir: string): Promise<void> {
-  const home = dshHome()
-  const fs = deps.getFs()
-  if (!home || !fs || !dir) return
-  try {
-    const target = await fs.resolve(POINTER_FILE, { cwd: home })
-    await fs.writeText(target, JSON.stringify({ path: dir }, null, 2), undefined, undefined,
-      { mode: 'workspace-write', workspaceRoot: home })
-  } catch (e) { /* best-effort */ }
+/** True when the Loader handed us a schema-parsed config with volatile refs. */
+export function hasVolatileConfig(raw: any): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  for (const key of Object.keys(raw)) {
+    if (isVolatileRef((raw as any)[key])) return true
+  }
+  return false
 }
 
 /**
- * Candidate config directories, highest priority first. The pointer (the last
- * real location) is handled separately in resolveWorkspaceRoot.
+ * Read config values for one operation from either a plain config object
+ * (dynamic-plugin / tests) or the Loader's parsed volatile references. Never
+ * retain these values across operations when the input is volatile.
  */
-function candidateRoots(deps: ConfigDeps, defaultWorkspaceRoot: string): string[] {
-  const out: string[] = []
-  const push = (c: string) => {
-    c = String(c || '').replace(/[\\/]+$/, '')
-    if (c && !out.includes(c)) out.push(c)
+export function readConfigInput(raw: any): any {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const out: any = {}
+  for (const key of Object.keys(raw)) {
+    const value = (raw as any)[key]
+    out[key] = isVolatileRef(value) ? value.get() : value
   }
-  // 1. the calling session (agents.currentInitiator): the session that
-  //    actually uses the plugin, so config follows the user's workspace.
-  try {
-    const agentsSvc = deps.getAgents()
-    const init = agentsSvc && typeof agentsSvc.currentInitiator === 'function'
-      ? agentsSvc.currentInitiator()
-      : undefined
-    const sessionsSvc = deps.getSessions()
-    if (init && sessionsSvc && typeof sessionsSvc.get === 'function') {
-      push(sessionCwdOf(sessionsSvc.get(init.id) || init))
-    }
-  } catch (e) { /* skip */ }
-  // 2. every session whose cwd matches the repo basename (last wins, so the
-  //    newest checkout is preferred when several exist).
-  const sessionsSvc = deps.getSessions()
-  if (sessionsSvc && typeof sessionsSvc.list === 'function') {
-    try {
-      const matches: string[] = []
-      for (const s of sessionsSvc.list()) {
-        const c = sessionCwdOf(s).replace(/[\\/]+$/, '')
-        if (/dsh-save-money$/i.test(c)) matches.push(c)
-      }
-      for (const m of matches) push(m)
-    } catch (e) { /* skip */ }
-  }
-  // 3. process.cwd() itself (official module form only; the harness may be
-  //    started from the repo checkout).
-  try {
-    if (typeof process !== 'undefined' && process && typeof process.cwd === 'function') {
-      push(String(process.cwd()))
-    }
-  } catch (e) { /* skip */ }
-  // 4. sibling of process.cwd() named dsh-save-money — the README
-  //    quick-install layout: ~/app/dsh-save-money next to
-  //    ~/app/deepseek-harness, harness started from the latter.
-  try {
-    if (typeof process !== 'undefined' && process && typeof process.cwd === 'function') {
-      const cwd = String(process.cwd()).replace(/[\\/]+$/, '')
-      const idx = Math.max(cwd.lastIndexOf('\\'), cwd.lastIndexOf('/'))
-      if (idx > 0) push(cwd.slice(0, idx + 1) + 'dsh-save-money')
-    }
-  } catch (e) { /* skip */ }
-  // 5. sandboxPolicy fallback (the harness install dir).
-  push(defaultWorkspaceRoot)
   return out
+}
+
+/** Deep-copy one config so callers can never mutate the live object. */
+export function cloneConfig(c: SaveMoneyConfig): SaveMoneyConfig {
+  return {
+    enabled: c.enabled,
+    timezone: c.timezone,
+    warnMinutes: c.warnMinutes,
+    reconcileOnStart: c.reconcileOnStart,
+    lang: c.lang,
+    showBalance: c.showBalance,
+    modelApply: { ...c.modelApply },
+    activeDays: [...c.activeDays],
+    windows: c.windows.map((w) => ({ ...w, ...(w.days !== undefined ? { days: [...w.days] } : {}) })),
+  }
+}
+
+/**
+ * Tolerant read of a row config (preserves the old load semantics: each
+ * malformed field is ignored and keeps its default while valid fields are
+ * adopted). Used for the config handed to apply(ctx, config); strict writes go
+ * through applyConfigPatch.
+ */
+export function coerceConfig(raw: any): SaveMoneyConfig {
+  raw = readConfigInput(raw)
+  const next = cloneDefaults()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return next
+  if (typeof raw.enabled === 'boolean') next.enabled = raw.enabled
+  if (typeof raw.timezone === 'string' && isValidTz(raw.timezone)) next.timezone = raw.timezone
+  if (typeof raw.warnMinutes === 'number' && Number.isFinite(raw.warnMinutes) && raw.warnMinutes >= 0) next.warnMinutes = raw.warnMinutes
+  if (typeof raw.reconcileOnStart === 'boolean') next.reconcileOnStart = raw.reconcileOnStart
+  if (typeof raw.showBalance === 'boolean') next.showBalance = raw.showBalance
+  if (LANGS.includes(raw.lang)) next.lang = raw.lang
+  if (Array.isArray(raw.windows)) {
+    const v = validateWindows(raw.windows, next.timezone)
+    if (v.ok) {
+      next.windows = raw.windows.map((w: TimeWindow) => {
+        const out: any = { ...w }
+        if (Array.isArray(w && (w as any).days)) out.days = [...(w as any).days]
+        return out
+      })
+    }
+  }
+  // modelApply: only adopt tiers the user actually saved (boolean per tier;
+  // broken/missing tiers keep the default). Legacy v1.4.1-1.4.3 keys
+  // (opencode-*) migrate to the new "other" group so choices survive.
+  if (raw.modelApply && typeof raw.modelApply === 'object') {
+    const ma: any = { ...next.modelApply }
+    for (const key of MODEL_APPLY_KEYS) {
+      if (typeof raw.modelApply[key] === 'boolean') ma[key] = raw.modelApply[key]
+    }
+    for (const legacy of Object.keys(LEGACY_APPLY_KEYS)) {
+      const target = LEGACY_APPLY_KEYS[legacy]
+      if (typeof raw.modelApply[legacy] === 'boolean' && typeof raw.modelApply[target] !== 'boolean') {
+        ma[target] = raw.modelApply[legacy]
+      }
+    }
+    next.modelApply = ma
+  }
+  // Global weekday switch: valid 1-7 ints; empty array is allowed (= never
+  // pause); invalid entries are dropped (old load semantics).
+  if (Array.isArray(raw.activeDays)) {
+    next.activeDays = raw.activeDays.filter((d: any) => Number.isInteger(d) && d >= 1 && d <= 7)
+  }
+  return next
+}
+
+export interface ConfigPatchResult {
+  ok: boolean
+  error?: string
+  config?: SaveMoneyConfig
+}
+
+/**
+ * Strictly apply a partial config patch to a base config with full
+ * validation. Unknown patch keys are whitelisted away; modelApply merges per
+ * tier (and migrates legacy opencode-* keys, new key winning when both are
+ * present); windows/activeDays/timezone/warnMinutes are validated exactly as
+ * the old JSON persistence path did.
+ */
+export function applyConfigPatch(base: SaveMoneyConfig, patch: any): ConfigPatchResult {
+  const p: any = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : {}
+  const next: any = cloneConfig(base)
+  for (const key of ['enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart', 'lang', 'showBalance', 'modelApply', 'activeDays'] as const) {
+    if (p[key] !== undefined) next[key] = p[key]
+  }
+  if (next.windows === undefined) next.windows = []
+  if (next.enabled !== undefined && typeof next.enabled !== 'boolean') {
+    return { ok: false, error: 'enabled must be a boolean' }
+  }
+  if (next.reconcileOnStart !== undefined && typeof next.reconcileOnStart !== 'boolean') {
+    return { ok: false, error: 'reconcileOnStart must be a boolean' }
+  }
+  if (next.activeDays !== undefined) {
+    if (!Array.isArray(next.activeDays) ||
+        !next.activeDays.every((d: any) => Number.isInteger(d) && d >= 1 && d <= 7)) {
+      return { ok: false, error: 'activeDays must be an array of 1-7 (may be empty = never pause)' }
+    }
+  }
+  const v = validateWindows(next.windows, next.timezone)
+  if (!v.ok) return { ok: false, error: v.error }
+  if (next.timezone !== undefined && (typeof next.timezone !== 'string' || !isValidTz(next.timezone))) {
+    return { ok: false, error: 'invalid IANA timezone: ' + next.timezone }
+  }
+  if (next.warnMinutes !== undefined && (!Number.isFinite(next.warnMinutes) || next.warnMinutes < 0)) {
+    return { ok: false, error: 'warnMinutes must be >= 0' }
+  }
+  if (next.showBalance !== undefined && typeof next.showBalance !== 'boolean') {
+    return { ok: false, error: 'showBalance must be a boolean' }
+  }
+  if (next.modelApply !== undefined) {
+    if (!next.modelApply || typeof next.modelApply !== 'object') {
+      return { ok: false, error: 'modelApply must be an object' }
+    }
+    for (const key of MODEL_APPLY_KEYS) {
+      if (next.modelApply[key] !== undefined && typeof next.modelApply[key] !== 'boolean') {
+        return { ok: false, error: 'modelApply.' + key + ' must be a boolean' }
+      }
+    }
+  }
+  if (next.lang !== undefined && !LANGS.includes(next.lang)) {
+    return { ok: false, error: 'lang must be one of auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko' }
+  }
+  // modelApply per-tier merge: a patch only overrides the tiers it names, so
+  // { modelApply: { 'other-pro': true } } keeps the official tiers.
+  if (p.modelApply && typeof p.modelApply === 'object') {
+    const merged: Record<string, boolean> = { ...base.modelApply }
+    for (const key of MODEL_APPLY_KEYS) {
+      if (typeof p.modelApply[key] === 'boolean') merged[key] = p.modelApply[key]
+    }
+    for (const legacy of Object.keys(LEGACY_APPLY_KEYS)) {
+      const target = LEGACY_APPLY_KEYS[legacy]
+      if (typeof p.modelApply[legacy] === 'boolean' && typeof p.modelApply[target] !== 'boolean') {
+        merged[target] = p.modelApply[legacy]
+      }
+    }
+    next.modelApply = merged
+  }
+  return { ok: true, config: cloneConfig(next) }
+}
+
+/** Normalized slash path for row-name matching (Windows/Linux/URL-ish forms). */
+function normalizeRowName(name: any): string {
+  return typeof name === 'string' ? name.replace(/\\/g, '/') : ''
+}
+
+/**
+ * Recognize this plugin's Loader row across install forms:
+ *   - bundle patch id "save-money" (options.id)
+ *   - link / --patch name "dsh-save-money"
+ *   - absolute or relative path ".../dsh-save-money/plugin/index.js"
+ *   - the exact Loader entry handed to this plugin instance (ctx.fiber.entry)
+ *     when its name is a plugin/index.js path under an arbitrary directory.
+ */
+export function isSaveMoneyRow(entry: any, hint?: any): boolean {
+  const options = entry && entry.options
+  if (!options) return false
+  if (options.id === 'save-money') return true
+  const name = normalizeRowName(options.name)
+  if (name === 'dsh-save-money' || name === 'save-money') return true
+  if (/(^|\/)dsh-save-money(\/|$)/i.test(name)) return true
+  if (entry === hint && /(^|\/)plugin\/index\.js$/i.test(name)) return true
+  return false
+}
+
+/**
+ * Locate the single addressable config row for this plugin. Missing or
+ * ambiguous rows are reported as errors so a write never guesses a profile
+ * row and never touches another plugin's configuration.
+ */
+export function findSaveMoneyEntry(entries: any[], hint?: any): { ok: true; entry: any } | { ok: false; error: string } {
+  const list = Array.isArray(entries) ? entries : []
+  const matches = list.filter((entry) => isSaveMoneyRow(entry, hint))
+  if (matches.length === 1) return { ok: true, entry: matches[0] }
+  if (matches.length === 0) {
+    return { ok: false, error: 'save-money configuration row was not found in this profile (cannot save)' }
+  }
+  return { ok: false, error: 'save-money configuration row is ambiguous: ' + matches.length + ' matching rows in this profile (cannot save)' }
+}
+
+/** Directory part of a path without importing node:path (sandbox-safe). */
+export function dirOfPath(p: string): string {
+  const s = String(p || '').replace(/[\\/]+$/, '')
+  const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
+  return i > 0 ? s.slice(0, i) : ''
+}
+
+export interface ConfigDeps {
+  /** DSH optional configEditor service (may be absent / late). */
+  getConfigEditor(): any
+  /** Loader entry of this plugin instance (ctx.fiber.entry), if exposed. */
+  getEntry?(): any
+  /** Called after a successful save that may open the gate. */
+  onConfigOpened?: () => void
+}
+
+/** True for errors caused by the row being replaced while a save was in flight. */
+export function isRetryableEntryError(message: string): boolean {
+  return /no longer available|changed during reload|changed during the edit/i.test(String(message || ''))
 }
 
 /**
  * Create the config controller bound to one plugin instance.
  *
- * `deps` supplies the deferred service getters and an optional gate-open
- * callback. The returned controller owns the mutable config state and exposes
- * the persistence + validation surface the rest of the plugin calls.
+ * `initialRaw` is the row config Cordis/Loader handed to apply(ctx, config).
+ * The returned controller owns the mutable live config and the validated save
+ * path through configEditor.edit. Saves are serialized per instance and
+ * re-resolved through editor.entries() on every attempt so a Loader reload
+ * that replaces the entry object cannot wedge or target a stale row.
  */
-export function createConfig(deps: ConfigDeps) {
-  // Mutable config state. `cfgRef` is a stable object whose `.cfg` field is
-  // replaced on load/apply — callers that hold `cfgRef` always see the latest.
-  const cfgRef: { cfg: SaveMoneyConfig } = { cfg: { ...CONFIG_DEFAULTS, windows: [] as TimeWindow[] } }
-  let configLoaded = false
-  let configPath = ''
-  let resolvedConfigDir = ''
-  const defaultWorkspaceRoot: string = (() => {
-    const sandboxPolicy = deps.getSandboxPolicy()
-    return (sandboxPolicy && typeof sandboxPolicy.workspaceRoot === 'string' && sandboxPolicy.workspaceRoot.length > 0)
-      ? sandboxPolicy.workspaceRoot
-      : ''
-  })()
+export function createConfig(initialRaw: any, deps: ConfigDeps) {
+  const liveRaw = initialRaw
+  const cfgRef: { cfg: SaveMoneyConfig } = { cfg: coerceConfig(liveRaw) }
+  let configLoaded = !!(liveRaw && typeof liveRaw === 'object' && !Array.isArray(liveRaw) && Object.keys(liveRaw).length > 0)
+  let queue: Promise<any> = Promise.resolve()
 
-  /** The first directory that actually contains a config file wins; see
-   * candidateRoots for the priority list. */
-  const resolveWorkspaceRoot = async (): Promise<string> => {
-    const fs = deps.getFs()
-    if (!fs) return defaultWorkspaceRoot
-    const ptr = await readPointer(deps)
-    if (ptr) {
-      try {
-        await fs.readText(await fs.resolve(CONFIG_FILE, { cwd: ptr }))
-        resolvedConfigDir = ptr
-        return ptr
-      } catch (e) { /* pointer stale — fall through to candidates */ }
-    }
-    const roots = candidateRoots(deps, defaultWorkspaceRoot)
-    for (const dir of roots) {
-      if (!dir) continue
-      try {
-        await fs.readText(await fs.resolve(CONFIG_FILE, { cwd: dir }))
-        resolvedConfigDir = dir
-        return dir
-      } catch (e) { /* no config here — try next */ }
-    }
-    // No config exists anywhere yet: prefer a repo-named candidate (the
-    // sibling-directory layout from the README, or a session cwd), so a fresh
-    // install writes next to the checkout instead of polluting the harness
-    // install dir; fall back to the first candidate.
-    let target = ''
-    for (const dir of roots) {
-      if (dir && /dsh-save-money$/i.test(dir)) { target = dir; break }
-    }
-    resolvedConfigDir = target || roots[0] || defaultWorkspaceRoot
-    return resolvedConfigDir
-  }
-
-  const persistConfig = async (): Promise<void> => {
-    const fs = deps.getFs()
-    if (!fs) {
-      console.error('[save-money] persist skipped: fs service unavailable')
-      return
-    }
+  const getEditor = (): any => {
     try {
-      const workspaceRoot = await resolveWorkspaceRoot()
-      if (!workspaceRoot) return
-      const target = await fs.resolve(CONFIG_FILE, { cwd: workspaceRoot })
-      configPath = fs.processPath ? String(fs.processPath(target)) : String(target && (target.path || target.filePath || ''))
-      await fs.writeText(target, JSON.stringify(snapshot(), null, 2), undefined, undefined,
-        { mode: 'workspace-write', workspaceRoot })
-      await writePointer(deps, workspaceRoot)
-      console.log('[save-money] config persisted to ' + workspaceRoot + '\\' + CONFIG_FILE)
-    } catch (e: any) {
-      console.error('[save-money] persist failed: ' + String((e && e.message) || e))
-    }
+      const ed = deps.getConfigEditor && deps.getConfigEditor()
+      return ed || undefined
+    } catch (e) { return undefined }
   }
-
-  const loadConfig = async (): Promise<void> => {
-    const fs = deps.getFs()
-    if (!fs) {
-      console.error('[save-money] load skipped: fs service unavailable')
-      return
-    }
-    try {
-      const workspaceRoot = await resolveWorkspaceRoot()
-      if (!workspaceRoot) return
-      const target = await fs.resolve(CONFIG_FILE, { cwd: workspaceRoot })
-      configPath = fs.processPath ? String(fs.processPath(target)) : String(target && (target.path || target.filePath || ''))
-      const text = await fs.readText(target)
-      const data = JSON.parse(text)
-      configLoaded = true
-      const next = { ...cfgRef.cfg }
-      if (typeof data.enabled === 'boolean') next.enabled = data.enabled
-      if (typeof data.timezone === 'string' && isValidTz(data.timezone)) next.timezone = data.timezone
-      if (typeof data.warnMinutes === 'number' && data.warnMinutes >= 0) next.warnMinutes = data.warnMinutes
-      if (typeof data.reconcileOnStart === 'boolean') next.reconcileOnStart = data.reconcileOnStart
-      if (typeof data.showBalance === 'boolean') next.showBalance = data.showBalance
-      if (data.lang === 'auto' || data.lang === 'zh' || data.lang === 'zh-TW' || data.lang === 'en' ||
-          data.lang === 'de' || data.lang === 'fr' || data.lang === 'es' || data.lang === 'it' ||
-          data.lang === 'pt' || data.lang === 'ja' || data.lang === 'ko') next.lang = data.lang
-      if (Array.isArray(data.windows)) {
-        const v = validateWindows(data.windows, next.timezone)
-        if (v.ok) next.windows = data.windows.map((w: TimeWindow) => ({ ...w }))
-      }
-      // modelApply: only adopt tiers the user actually saved (boolean per tier;
-      // broken/missing tiers keep the current value). No field → keep default.
-      // Legacy v1.4.1-1.4.3 keys (opencode-*) are migrated to the new "other"
-      // group so existing user choices survive the upgrade.
-      if (data.modelApply && typeof data.modelApply === 'object') {
-        const ma: any = { ...next.modelApply }
-        for (const key of MODEL_APPLY_KEYS) {
-          if (typeof data.modelApply[key] === 'boolean') ma[key] = data.modelApply[key]
-        }
-        for (const legacy of Object.keys(LEGACY_APPLY_KEYS)) {
-          const target = LEGACY_APPLY_KEYS[legacy]
-          // Migrate only when the config did NOT already set the new key
-          // (new key wins when both are present).
-          if (typeof data.modelApply[legacy] === 'boolean' && typeof data.modelApply[target] !== 'boolean') {
-            ma[target] = data.modelApply[legacy]
-          }
-        }
-        next.modelApply = ma
-      }
-      // Global weekday switch: valid 1-7 ints; empty array is allowed (= never
-      // pause); invalid → keep default.
-      if (Array.isArray(data.activeDays)) {
-        next.activeDays = data.activeDays.filter((d: any) => Number.isInteger(d) && d >= 1 && d <= 7)
-      }
-      // In-place update keeps the `cfgRef.cfg` reference stable, so callers
-      // that captured it (e.g. the host's `const cfg = cfgRef.cfg`) always see
-      // the latest config without re-reading.
-      Object.assign(cfgRef.cfg, next)
-      console.log('[save-money] config loaded from ' + workspaceRoot + '\\' + CONFIG_FILE)
-    } catch (e: any) {
-      console.log('[save-money] no config file (fresh start): ' + String((e && e.message) || e))
-    }
+  const editorInfo = () => {
+    const editor = getEditor()
+    const path = editor && typeof editor.documentPath === 'string' ? editor.documentPath : ''
+    return { editor, path, dir: path ? dirOfPath(path) : '' }
   }
+  const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
+    const run = queue.then(task, task)
+    queue = run.then(() => undefined, () => undefined)
+    return run
+  }
+  const snapshotOf = (c: SaveMoneyConfig) => cloneConfig(c)
+  const snapshot = () => snapshotOf(cfgRef.cfg)
 
   /**
-   * Apply a partial patch with full validation. On success persists and (when
-   * the gate opens) wakes waiters via deps.onConfigOpened.
+   * Re-read the Loader's volatile references after a volatile-only patch
+   * update. Returns true when the effective config changed. Plain configs
+   * (dynamic-plugin form / tests without a volatile schema) return false.
    */
-  function applyConfig(patch: any): any {
-    // Whitelist: only known config keys are accepted, so a malformed/unknown
-    // patch (e.g. `evil: 42`, `enabled: "yes"`) can never pollute the live
-    // config object. Boolean fields are type-checked below.
-    const p: any = (patch && typeof patch === 'object') ? patch : {}
-    const next: any = { ...cfgRef.cfg }
-    for (const key of ['enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart', 'lang', 'showBalance', 'modelApply', 'activeDays'] as const) {
-      if (p[key] !== undefined) next[key] = p[key]
-    }
-    if (next.windows === undefined) next.windows = []
-    if (next.enabled !== undefined && typeof next.enabled !== 'boolean') {
-      return { ok: false, error: 'enabled must be a boolean' }
-    }
-    if (next.reconcileOnStart !== undefined && typeof next.reconcileOnStart !== 'boolean') {
-      return { ok: false, error: 'reconcileOnStart must be a boolean' }
-    }
-    if (next.activeDays !== undefined) {
-      if (!Array.isArray(next.activeDays) ||
-          !next.activeDays.every((d: any) => Number.isInteger(d) && d >= 1 && d <= 7)) {
-        return { ok: false, error: 'activeDays must be an array of 1-7 (may be empty = never pause)' }
-      }
-    }
-    const v = validateWindows(next.windows, next.timezone)
-    if (!v.ok) return { ok: false, error: v.error }
-    if (next.timezone !== undefined && !isValidTz(next.timezone)) {
-      return { ok: false, error: 'invalid IANA timezone: ' + next.timezone }
-    }
-    if (next.warnMinutes !== undefined && (!Number.isFinite(next.warnMinutes) || next.warnMinutes < 0)) {
-      return { ok: false, error: 'warnMinutes must be >= 0' }
-    }
-    if (next.showBalance !== undefined && typeof next.showBalance !== 'boolean') {
-      return { ok: false, error: 'showBalance must be a boolean' }
-    }
-    if (next.modelApply !== undefined) {
-      if (!next.modelApply || typeof next.modelApply !== 'object') {
-        return { ok: false, error: 'modelApply must be an object' }
-      }
-      for (const key of MODEL_APPLY_KEYS) {
-        if (next.modelApply[key] !== undefined && typeof next.modelApply[key] !== 'boolean') {
-          return { ok: false, error: 'modelApply.' + key + ' must be a boolean' }
-        }
-      }
-    }
-    if (next.lang !== undefined && !LANGS.includes(next.lang)) {
-      return { ok: false, error: 'lang must be one of auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko' }
-    }
-    // modelApply per-tier merge: a patch only overrides the tiers it names,
-    // so { modelApply: { 'other-pro': true } } keeps the official tiers.
-    // Legacy v1.4.1-1.4.3 keys (opencode-*) in a patch are migrated too.
-    if (patch && patch.modelApply && typeof patch.modelApply === 'object') {
-      const merged: Record<string, boolean> = { ...cfgRef.cfg.modelApply }
-      for (const key of MODEL_APPLY_KEYS) {
-        if (typeof patch.modelApply[key] === 'boolean') merged[key] = patch.modelApply[key]
-      }
-      for (const legacy of Object.keys(LEGACY_APPLY_KEYS)) {
-        const target = LEGACY_APPLY_KEYS[legacy]
-        // Migrate only when the patch did NOT explicitly set the new key
-        // (new key wins when both are present).
-        if (typeof patch.modelApply[legacy] === 'boolean' && typeof patch.modelApply[target] !== 'boolean') {
-          merged[target] = patch.modelApply[legacy]
-        }
-      }
-      next.modelApply = merged as any
-    }
-    // In-place update keeps the `cfgRef.cfg` reference stable (see loadConfig).
+  function syncFromLive(): boolean {
+    if (!hasVolatileConfig(liveRaw)) return false
+    const next = coerceConfig(liveRaw)
+    if (JSON.stringify(next) === JSON.stringify(cfgRef.cfg)) return false
     Object.assign(cfgRef.cfg, next)
-    // Delegate the wake decision to the host: the gate is open only when the
-    // new config actually releases suspended requests (disable / window
-    // change), so the host wakes waiters only then.
-    if (deps.onConfigOpened) deps.onConfigOpened()
-    void persistConfig()
-    return { ok: true, config: snapshot() }
+    return true
   }
 
-  function snapshot() {
-    return {
-      enabled: cfgRef.cfg.enabled,
-      timezone: cfgRef.cfg.timezone,
-      warnMinutes: cfgRef.cfg.warnMinutes,
-      reconcileOnStart: cfgRef.cfg.reconcileOnStart,
-      lang: cfgRef.cfg.lang,
-      showBalance: cfgRef.cfg.showBalance,
-      modelApply: { ...cfgRef.cfg.modelApply },
-      activeDays: [...cfgRef.cfg.activeDays],
-      windows: cfgRef.cfg.windows.map((w) => ({ ...w })),
+  async function saveWithEditor(patch: any): Promise<any> {
+    let lastError: any = null
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const editor = getEditor()
+      if (!editor || typeof editor.edit !== 'function' || typeof editor.entries !== 'function') {
+        return {
+          ok: false,
+          error: 'configEditor service is unavailable; configuration cannot be saved in this profile',
+        }
+      }
+      let entries: any[]
+      try { entries = editor.entries() } catch (e: any) {
+        return { ok: false, error: 'cannot read profile configuration rows: ' + String((e && e.message) || e) }
+      }
+      const located = findSaveMoneyEntry(entries, deps.getEntry ? deps.getEntry() : undefined)
+      if (!located.ok) {
+        console.error('[save-money] ' + located.error)
+        return { ok: false, error: located.error }
+      }
+      const entry = located.entry
+      let saved: SaveMoneyConfig | null = null
+      let validationError = ''
+      try {
+        await editor.edit(entry, (current: any, inherited: any) => {
+          // current = the row's live composed config; fall back to the
+          // inherited layer when the row override is empty.
+          const baseRaw = (current && typeof current === 'object' && !Array.isArray(current) && Object.keys(current).length > 0)
+            ? current
+            : inherited
+          const result = applyConfigPatch(coerceConfig(baseRaw), patch)
+          if (!result.ok || !result.config) {
+            validationError = result.error || 'invalid configuration'
+            const err: any = new Error(validationError)
+            err.code = 'CONFIG_INVALID'
+            throw err
+          }
+          saved = result.config
+          return snapshotOf(saved)
+        })
+      } catch (e: any) {
+        const msg = String((e && e.message) || e)
+        if (validationError) return { ok: false, error: validationError }
+        if ((e && e.code) === 'CONFIG_INVALID') return { ok: false, error: msg }
+        lastError = e
+        if (attempt === 0 && isRetryableEntryError(msg)) continue
+        console.error('[save-money] config save failed: ' + msg)
+        return { ok: false, error: 'configuration save failed: ' + msg }
+      }
+      if (!saved) return { ok: false, error: 'configuration save did not produce a config' }
+      // With a volatile schema the Loader committed the new values into the
+      // running references during reconcile; read those back. Plain configs
+      // (dynamic-plugin form / mocks) use the validated save result.
+      Object.assign(cfgRef.cfg, hasVolatileConfig(liveRaw) ? coerceConfig(liveRaw) : snapshotOf(saved))
+      configLoaded = true
+      if (deps.onConfigOpened) {
+        try { deps.onConfigOpened() } catch (e) { /* gate wake must never fail a save */ }
+      }
+      console.log('[save-money] config saved to ' + (typeof editor.documentPath === 'string' && editor.documentPath ? editor.documentPath : 'profile patch'))
+      return { ok: true, config: snapshotOf(saved) }
     }
+    return { ok: false, error: 'configuration save failed: ' + String((lastError && lastError.message) || lastError) }
+  }
+
+  /** Validate + persist a partial config patch. Serialized; never writes JSON. */
+  async function applyPatchToConfig(patch: any): Promise<any> {
+    const p: any = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : {}
+    // Fast rejection before touching the editor; validated again under the
+    // editor's lock against the live row config.
+    const pre = applyConfigPatch(cfgRef.cfg, p)
+    if (!pre.ok) return { ok: false, error: pre.error }
+    // No-op edits (e.g. clicking a switch that is already in that state) must
+    // not pay for the costly configEditor reconcile/reload.
+    if (pre.config && JSON.stringify(pre.config) === JSON.stringify(snapshot())) {
+      return { ok: true, config: snapshot(), unchanged: true }
+    }
+    return enqueue(() => saveWithEditor(p))
   }
 
   return {
     get cfg(): SaveMoneyConfig { return cfgRef.cfg },
     get configLoaded(): boolean { return configLoaded },
-    get configPath(): string { return configPath },
-    get resolvedConfigDir(): string { return resolvedConfigDir },
-    get defaultWorkspaceRoot(): string { return defaultWorkspaceRoot },
-    load: loadConfig,
-    persist: persistConfig,
-    apply: applyConfig,
+    get configPath(): string { return editorInfo().path },
+    get configDir(): string { return editorInfo().dir },
+    get configEditorAvailable(): boolean { return !!editorInfo().editor },
+    get hasLiveConfig(): boolean { return hasVolatileConfig(liveRaw) },
+    syncFromLive,
+    apply: applyPatchToConfig,
     snapshot,
-    resolveWorkspaceRoot,
   }
 }

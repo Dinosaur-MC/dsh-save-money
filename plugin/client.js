@@ -20,11 +20,51 @@ window.__ModuleLoader__.load({
 // 'auto' (follow the browser) — see refresh() below and the settings dropdown.
 let currentLang = detectLang();
 // Plugin name + version shown next to the Save button in the settings popover.
-// '1.4.4' is replaced at build time (scripts/build.js) with the real
+// '1.6.0' is replaced at build time (scripts/build.js) with the real
 // version from package.json — never edit this literal by hand.
-const PLUGIN_VERSION = '1.4.4';
+const PLUGIN_VERSION = '1.6.0';
 // Local translator bound to the reactive language.
 const translate = (key, vars) => t(currentLang, key, vars);
+/** Timer service key compatibility: <=0.3 uses timer, 0.4-alpha.2+ uses std:timer. */
+function readTimerService(target, key) {
+    try {
+        const svc = target && typeof target.get === 'function' ? target.get(key) : undefined;
+        if (svc)
+            return svc;
+    }
+    catch (e) { /* service lookup may be unavailable in a sandbox */ }
+    try {
+        if (key === 'std:timer' && target.std && target.std.timer)
+            return target.std.timer;
+        if (key === 'timer' && target.timer)
+            return target.timer;
+    }
+    catch (e) { /* direct service reads require inject on newer Cordis */ }
+    return undefined;
+}
+/** Run start() now if a timer service is ready, otherwise when either key appears. */
+function waitForTimerService(rootCtx, start) {
+    const direct = readTimerService(rootCtx, 'std:timer') || readTimerService(rootCtx, 'timer');
+    if (direct) {
+        start(rootCtx, direct);
+        return true;
+    }
+    if (!rootCtx || typeof rootCtx.inject !== 'function')
+        return false;
+    let started = false;
+    const ready = (sub, key) => {
+        if (started)
+            return;
+        const timer = readTimerService(sub, key);
+        if (!timer)
+            return;
+        started = true;
+        start(sub, timer);
+    };
+    rootCtx.inject(['std:timer'], (sub) => ready(sub, 'std:timer'));
+    rootCtx.inject(['timer'], (sub) => ready(sub, 'timer'));
+    return true;
+}
 /**
  * dsh-save-money — Pure scheduling/time logic (single source of truth).
  *
@@ -343,6 +383,179 @@ function renderBalanceElement(balance, React) {
         },
     }, currencySymbol(b.currency) + b.total);
 }
+/**
+ * dsh-save-money — Client config helpers (optimistic UI + coalesced saves).
+ *
+ * The profile patch save through DSH configEditor is authoritative but slow:
+ * configEditor.edit reconciles the whole profile twice and remounts the
+ * save-money row. The browser therefore applies each setting immediately to
+ * its local snapshot, coalesces rapid edits into one configure request, and
+ * only reconciles with the Host status once the batch has settled. A rejected
+ * save is surfaced to the UI and the Host snapshot is re-read to roll back.
+ *
+ * Pure data/queue helpers live here so they can be unit-tested without React.
+ * Inlined into the Client plugin body at build time (scripts/build.js).
+ */
+/** Config keys accepted by the Host configure endpoint. */
+const CONFIG_PATCH_KEYS = [
+    'enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart',
+    'lang', 'showBalance', 'modelApply', 'activeDays',
+];
+function isRecord(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+function cloneValue(value) {
+    if (Array.isArray(value))
+        return value.map(cloneValue);
+    if (isRecord(value)) {
+        const out = {};
+        for (const key of Object.keys(value))
+            out[key] = cloneValue(value[key]);
+        return out;
+    }
+    return value;
+}
+/**
+ * Merge a partial config patch into an existing partial patch. Only known
+ * config keys are kept; modelApply is merged per tier, every other field is
+ * replaced by the newer value.
+ */
+function mergeConfigPatches(base, patch) {
+    const out = isRecord(base) ? cloneValue(base) : {};
+    if (!isRecord(patch))
+        return out;
+    for (const key of CONFIG_PATCH_KEYS) {
+        const value = patch[key];
+        if (value === undefined)
+            continue;
+        if (key === 'modelApply' && isRecord(value)) {
+            out.modelApply = { ...(isRecord(out.modelApply) ? cloneValue(out.modelApply) : {}), ...cloneValue(value) };
+        }
+        else {
+            out[key] = cloneValue(value);
+        }
+    }
+    return out;
+}
+/** Apply a partial patch optimistically to a Host status snapshot. */
+function applyOptimisticPatch(status, patch) {
+    const base = isRecord(status) ? status : {};
+    const next = { ...base };
+    next.config = mergeConfigPatches(base.config, patch);
+    if (isRecord(patch) && typeof patch.enabled === 'boolean')
+        next.enabled = patch.enabled;
+    return next;
+}
+/**
+ * Retry only failures that can come from the short route-less window while
+ * the Host plugin reloads after a profile-patch save. Application-level
+ * rejections (validation errors, 500s) are not retried.
+ */
+function isRetryableRequestError(error) {
+    const status = error && typeof error.status === 'number' ? error.status : NaN;
+    if ([404, 405, 408, 425, 502, 503, 504].includes(status))
+        return true;
+    const name = String((error && error.name) || '');
+    const message = String((error && (error.message || error.error)) || error || '');
+    if (name === 'SyntaxError' || /Unexpected token|not valid JSON|JSON at position/i.test(message))
+        return true;
+    if (/no longer available|changed during reload|changed during the edit/i.test(message))
+        return true;
+    return /Failed to fetch|fetch failed|NetworkError|ECONNRESET|ECONNREFUSED|socket hang up|network/i.test(message);
+}
+/** Run send(), retrying only transient reload-window errors with the given delays. */
+async function withRequestRetry(send, delays, wait) {
+    for (let attempt = 0;; attempt++) {
+        try {
+            return await send();
+        }
+        catch (e) {
+            if (attempt >= delays.length || !isRetryableRequestError(e))
+                throw e;
+            await wait(delays[attempt]);
+        }
+    }
+}
+/**
+ * Serialize configure requests and coalesce rapid edits. While one request is
+ * in flight, newer patches merge into the next batch. A failed save drops the
+ * queued batch and resolves every waiter with the same error result so the UI
+ * can roll back and show one consistent failure.
+ */
+function createConfigureQueue(options) {
+    const send = options.send;
+    const schedule = options.schedule;
+    const delay = Number.isFinite(options.debounceMs) ? Number(options.debounceMs) : 120;
+    let pending = null;
+    let waiters = [];
+    let scheduled = false;
+    let saving = false;
+    let disposed = false;
+    const settle = (list, result) => {
+        for (const waiter of list)
+            waiter.resolve(result);
+    };
+    const soon = (ms) => {
+        schedule(() => { if (!disposed)
+            void drain(); }, ms);
+    };
+    async function drain() {
+        if (saving || disposed || pending === null)
+            return;
+        saving = true;
+        const patch = pending;
+        const batch = waiters;
+        pending = null;
+        waiters = [];
+        let result;
+        try {
+            const response = await send(patch);
+            result = isRecord(response) ? response : { ok: true, ...(response === undefined ? {} : { value: response }) };
+        }
+        catch (e) {
+            result = { ok: false, error: String((e && e.message) || e) };
+        }
+        if (result && result.ok === false && pending !== null) {
+            const dropped = waiters;
+            pending = null;
+            waiters = [];
+            settle(dropped, result);
+        }
+        settle(batch, result);
+        saving = false;
+        if (pending !== null && !disposed)
+            soon(0);
+    }
+    return {
+        push(patchValue) {
+            if (disposed)
+                return Promise.resolve({ ok: false, error: 'configure queue disposed' });
+            pending = mergeConfigPatches(pending, patchValue);
+            const promise = new Promise((resolve) => { waiters.push({ resolve }); });
+            if (!scheduled && !saving) {
+                scheduled = true;
+                schedule(() => {
+                    scheduled = false;
+                    if (!disposed)
+                        void drain();
+                }, delay);
+            }
+            return promise;
+        },
+        dispose() {
+            disposed = true;
+            if (pending !== null || waiters.length > 0) {
+                const dropped = waiters;
+                pending = null;
+                waiters = [];
+                settle(dropped, { ok: false, error: 'configure queue disposed' });
+            }
+        },
+        isPending() {
+            return scheduled || saving || pending !== null;
+        },
+    };
+}
 const zh = {
     badgeDisabled: '未启用',
     badgePaused: '已经暂停',
@@ -364,6 +577,7 @@ const zh = {
     presetAdded: '已添加 {n} 组 DeepSeek 预设窗口（未启用，请自行勾选「启用」）。',
     applyFailed: '一键应用失败：',
     savedMsg: '已保存 {n} 组窗口。',
+    saveFailed: '保存失败：',
     enable: '启用',
     timezone: '时区',
     language: '语言',
@@ -433,6 +647,7 @@ const en = {
     presetAdded: 'Added {n} DeepSeek preset window(s) (not enabled — check "Enable" to activate).',
     applyFailed: 'One-click failed: ',
     savedMsg: 'Saved {n} window(s).',
+    saveFailed: 'Save failed: ',
     enable: 'Enable',
     timezone: 'Timezone',
     language: 'Language',
@@ -502,6 +717,7 @@ const de = {
     presetAdded: '{n} DeepSeek-Fenster hinzugefügt (nicht aktiviert – bitte „Aktiviert“ ankreuzen).',
     applyFailed: 'Ein-Klick fehlgeschlagen: ',
     savedMsg: '{n} Fenster gespeichert.',
+    saveFailed: 'Speichern fehlgeschlagen: ',
     enable: 'Aktiviert',
     timezone: 'Zeitzone',
     language: 'Sprache',
@@ -571,6 +787,7 @@ const fr = {
     presetAdded: '{n} fenêtre(s) DeepSeek ajoutée(s) (non activée(s) – cochez « Activer »).',
     applyFailed: 'Échec de l\u2019application : ',
     savedMsg: '{n} fenêtre(s) enregistrée(s).',
+    saveFailed: 'Échec de l’enregistrement : ',
     enable: 'Activer',
     timezone: 'Fuseau horaire',
     language: 'Langue',
@@ -640,6 +857,7 @@ const es = {
     presetAdded: '{n} ventana(s) DeepSeek añadida(s) (sin activar – marque « Activar »).',
     applyFailed: 'Error al aplicar: ',
     savedMsg: '{n} ventana(s) guardada(s).',
+    saveFailed: 'Error al guardar: ',
     enable: 'Activar',
     timezone: 'Zona horaria',
     language: 'Idioma',
@@ -709,6 +927,7 @@ const it = {
     presetAdded: '{n} finestra/e DeepSeek aggiunta/e (non attiva/e – spunta « Attiva »).',
     applyFailed: 'Applicazione fallita: ',
     savedMsg: '{n} finestra/e salvata/e.',
+    saveFailed: 'Salvataggio non riuscito: ',
     enable: 'Attiva',
     timezone: 'Fuso orario',
     language: 'Lingua',
@@ -778,6 +997,7 @@ const pt = {
     presetAdded: '{n} janela(s) DeepSeek adicionada(s) (sem ativar – marque « Ativar »).',
     applyFailed: 'Falha ao aplicar: ',
     savedMsg: '{n} janela(s) salva(s).',
+    saveFailed: 'Falha ao salvar: ',
     enable: 'Ativar',
     timezone: 'Fuso horário',
     language: 'Idioma',
@@ -847,6 +1067,7 @@ const ja = {
     presetAdded: 'DeepSeek プリセットウィンドウを {n} 件追加しました（未有効。ご自身で「有効」にチェックしてください）。',
     applyFailed: '適用に失敗しました:',
     savedMsg: '{n} 個のウィンドウを保存しました。',
+    saveFailed: '保存に失敗しました: ',
     enable: '有効',
     timezone: 'タイムゾーン',
     language: '言語',
@@ -916,6 +1137,7 @@ const ko = {
     presetAdded: 'DeepSeek 프리셋 창 {n}개를 추가했습니다(비활성화 상태. 「활성화」를 직접 체크하세요).',
     applyFailed: '적용 실패:',
     savedMsg: '창 {n}개를 저장했습니다.',
+    saveFailed: '저장 실패: ',
     enable: '활성화',
     timezone: '시간대',
     language: '언어',
@@ -985,6 +1207,7 @@ const zhTW = {
     presetAdded: '已新增 {n} 組 DeepSeek 預設視窗（未啟用，請自行勾選「啟用」）。',
     applyFailed: '一鍵套用失敗：',
     savedMsg: '已儲存 {n} 組視窗。',
+    saveFailed: '儲存失敗：',
     enable: '啟用',
     timezone: '時區',
     language: '語言',
@@ -1373,18 +1596,18 @@ function createSettingsView(deps) {
             setMsg(t('savedMsg', { n: clean.length }));
         };
         const b = badgeInfo(st);
-        return React.createElement('div', { style: { padding: '12px' } }, 
+        return React.createElement('div', { style: { padding: '12px' } },
         // Top: status text + end-this-window button (kept near the top; shown
         // only when a window is active — WARN or PAUSED)
         React.createElement('div', { style: { margin: '0 0 10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }, React.createElement('span', { style: { fontSize: '13px', fontWeight: 600, color: b.color } }, t('statusPrefix') + b.text + (st.state === 'PAUSED' && st.window ? t('windowSuffix', { a: st.window.pauseAt, b: st.window.resumeAt }) : '')), (st.state === 'WARN' || st.state === 'PAUSED')
             ? btn(t('endThisWindow'), () => void doEndWindow(), st.state === 'PAUSED')
-            : null, st.state === 'PAUSED' ? React.createElement('div', { style: { margin: '6px 0', fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' } }, t('pausedNote')) : null), 
+            : null, st.state === 'PAUSED' ? React.createElement('div', { style: { margin: '6px 0', fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' } }, t('pausedNote')) : null),
         // Green status line while "end this save mode" is in effect for the
         // current window (in-memory, one-shot): tells the user what happened
         // and how to reset it.
-        st.endWindowUntil ? React.createElement('div', { style: { margin: '6px 0 10px', fontSize: '12px', color: 'var(--dsw-alias-state-success-primary)', fontWeight: 600 } }, t('endWindowActive', { a: st.window ? st.window.pauseAt : '', b: st.window ? st.window.resumeAt : '', c: st.window ? st.window.resumeAt : '' })) : null, msg ? React.createElement('div', { style: { margin: '8px 0', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, msg) : null, 
+        st.endWindowUntil ? React.createElement('div', { style: { margin: '6px 0 10px', fontSize: '12px', color: 'var(--dsw-alias-state-success-primary)', fontWeight: 600 } }, t('endWindowActive', { a: st.window ? st.window.pauseAt : '', b: st.window ? st.window.resumeAt : '', c: st.window ? st.window.resumeAt : '' })) : null, msg ? React.createElement('div', { style: { margin: '8px 0', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, msg) : null, st.saveError ? React.createElement('div', { role: 'alert', style: { margin: '8px 0', fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, t('saveFailed') + String(st.saveError)) : null,
         // Enable + balance display share one row (two compact switches).
-        React.createElement('div', { style: { margin: '8px 0', display: 'flex', alignItems: 'center', gap: '18px', flexWrap: 'wrap' } }, switchRow(t('enable'), !!st.enabled, (v) => void doConfigure({ enabled: v })), switchRow(t('showBalance'), !!cfg.showBalance, (v) => void doConfigure({ showBalance: v }))), 
+        React.createElement('div', { style: { margin: '8px 0', display: 'flex', alignItems: 'center', gap: '18px', flexWrap: 'wrap' } }, switchRow(t('enable'), !!st.enabled, (v) => void doConfigure({ enabled: v })), switchRow(t('showBalance'), !!cfg.showBalance, (v) => void doConfigure({ showBalance: v }))),
         // Model tiers: checked = this tier pauses inside windows; unchecked =
         // exempt. Two rows — official / other — each with flash + pro + vision
         // checkboxes side by side. Default is the official tiers only; after the
@@ -1416,17 +1639,17 @@ function createSettingsView(deps) {
                 background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
                 border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px',
             },
-        }, 
+        },
         // Current timezone first, then the full IANA list sorted by offset
         // (offset computed with today's rules, so DST zones move correctly).
         [tz].concat(ALL_TIMEZONES.filter((x) => x.name !== tz).map((x) => x.name))
             .map((n) => {
             const off = TZ_OFF.get(n);
             return React.createElement('option', { key: n, value: n }, n + (off !== undefined && !Number.isNaN(off) ? ' (' + fmtOff(off) + ')' : ''));
-        }))), 
+        }))),
         // Language: auto (follow the browser) by default; manual choices are
-        // persisted into the host config (save-money.config.json, `lang` field)
-        // so they survive refresh/restart in every plugin form.
+        // persisted into the active profile's patch (configEditor) so it
+        // survives refresh/restart in every plugin form.
         row(t('language'), React.createElement('select', {
             value: langSel,
             onChange: (e) => {
@@ -1440,10 +1663,10 @@ function createSettingsView(deps) {
                 background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
                 border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px',
             },
-        }, React.createElement('option', { value: 'auto' }, t('langAuto')), React.createElement('option', { value: 'zh' }, t('langZh')), React.createElement('option', { value: 'zh-TW' }, t('langZhTw')), React.createElement('option', { value: 'en' }, t('langEn')), React.createElement('option', { value: 'de' }, t('langDe')), React.createElement('option', { value: 'fr' }, t('langFr')), React.createElement('option', { value: 'es' }, t('langEs')), React.createElement('option', { value: 'it' }, t('langIt')), React.createElement('option', { value: 'pt' }, t('langPt')), React.createElement('option', { value: 'ja' }, t('langJa')), React.createElement('option', { value: 'ko' }, t('langKo')))), 
+        }, React.createElement('option', { value: 'auto' }, t('langAuto')), React.createElement('option', { value: 'zh' }, t('langZh')), React.createElement('option', { value: 'zh-TW' }, t('langZhTw')), React.createElement('option', { value: 'en' }, t('langEn')), React.createElement('option', { value: 'de' }, t('langDe')), React.createElement('option', { value: 'fr' }, t('langFr')), React.createElement('option', { value: 'es' }, t('langEs')), React.createElement('option', { value: 'it' }, t('langIt')), React.createElement('option', { value: 'pt' }, t('langPt')), React.createElement('option', { value: 'ja' }, t('langJa')), React.createElement('option', { value: 'ko' }, t('langKo')))),
         // One-click DeepSeek preset button: sits right above the window list
         // (it is the windows' quick action)
-        React.createElement('div', { style: { margin: '10px 0 4px' } }, btn(t('deepseekPreset'), () => void applyDeepSeekPreset(), true)), 
+        React.createElement('div', { style: { margin: '10px 0 4px' } }, btn(t('deepseekPreset'), () => void applyDeepSeekPreset(), true)),
         // Global weekday switch (v1.4.4): which days saving applies to, right
         // above the window list. Default Mon–Fri (weekends off-peak all day
         // under the 2026-08-23 pricing rule). Saved with the windows.
@@ -1451,7 +1674,7 @@ function createSettingsView(deps) {
             onClick: () => delWin(i),
             style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '14px', color: 'var(--dsw-alias-state-error-primary)', padding: '2px 4px' },
             title: t('removeTitle'),
-        }, '✕'))), React.createElement('div', { style: { margin: '8px 0' } }, btn(t('addWindow'), () => addWin(), false)), 
+        }, '✕'))), React.createElement('div', { style: { margin: '8px 0' } }, btn(t('addWindow'), () => addWin(), false)),
         // Bottom: plugin name + version on the left, unified Save button
         React.createElement('div', { style: { margin: '10px 0 2px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' } }, React.createElement('span', {
             style: {
@@ -1681,7 +1904,7 @@ function createBarChart(deps) {
             }
         }
         // Layout: left column with Y ticks + right column (plot area + X axis)
-        return React.createElement('div', { style: { padding: '10px 12px 8px' } }, React.createElement('div', { style: { display: 'flex', alignItems: 'stretch' } }, 
+        return React.createElement('div', { style: { padding: '10px 12px 8px' } }, React.createElement('div', { style: { display: 'flex', alignItems: 'stretch' } },
         // Y tick column (amounts, absolutely positioned to align with bars)
         React.createElement('div', {
             style: {
@@ -1697,7 +1920,7 @@ function createBarChart(deps) {
                 transform: 'translateY(-50%)',
                 whiteSpace: 'nowrap',
             },
-        }, sym + fmtTickVal(v)))), 
+        }, sym + fmtTickVal(v)))),
         // Plot area + X axis
         React.createElement('div', { style: { flex: '1 1 0', minWidth: 0 } }, React.createElement('div', {
             style: {
@@ -1705,7 +1928,7 @@ function createBarChart(deps) {
                 height: HEIGHT + 'px',
                 borderBottom: '1px solid var(--dsw-alias-border-l1)',
             },
-        }, 
+        },
         // Horizontal grid lines (one per Y tick, dashed; the 0 baseline
         // solid) — the v===0 grid line doubles as the baseline.
         yTicks.map((v, i) => React.createElement('div', {
@@ -1719,7 +1942,7 @@ function createBarChart(deps) {
                 opacity: v === 0 ? 1 : 0.45,
                 pointerEvents: 'none',
             },
-        })), 
+        })),
         // Bars (each occupies 1/48 of the width)
         ordered.map((b, i) => {
             const innerStyle = barStyle(b);
@@ -1739,7 +1962,7 @@ function createBarChart(deps) {
             }, innerStyle
                 ? React.createElement('div', { style: innerStyle })
                 : null);
-        })), 
+        })),
         // X tick labels (whole hours)
         React.createElement('div', {
             style: {
@@ -1955,96 +2178,149 @@ function createUi(deps) {
 }
 
 return {
-    inject: ['timer'],
-    async apply(ctx) {
-        const slots = ctx.get('slots');
-        const timer = ctx.timer;
-        if (!React || !slots || !timer) {
-            console.error('[save-money] client apply aborted');
-            return;
+    inject: [],
+    async apply(rootCtx) {
+        if (!waitForTimerService(rootCtx, applyWithTimer)) {
+            console.error('[save-money] client apply aborted: timer service unavailable');
         }
-        // DSH system button component (ui-primitives): rounded capsule, tokens
-        // adapt to light/dark themes automatically. `require` comes from
-        // ModuleLoader; the synchronous require skips the async-load branch, and
-        // if that module's script is not registered yet it throws — caught below,
-        // falling back to hand-drawn buttons so the UI never hangs.
-        let DSHButton = undefined;
+    },
+};
+function applyWithTimer(ctx, timer) {
+    const slots = ctx.get('slots');
+    if (!React || !slots || !timer) {
+        console.error('[save-money] client apply aborted');
+        return;
+    }
+    // DSH system button component (ui-primitives): rounded capsule, tokens
+    // adapt to light/dark themes automatically. `require` comes from
+    // ModuleLoader; the synchronous require skips the async-load branch, and
+    // if that module's script is not registered yet it throws — caught below,
+    // falling back to hand-drawn buttons so the UI never hangs.
+    let DSHButton = undefined;
+    try {
+        DSHButton = (require('@deepseek-ai/dsh-client-ui-primitives') || {}).Button;
+    }
+    catch (e) {
+        console.error('[save-money] ui-primitives unavailable, falling back to hand-drawn buttons: ' + String((e && e.message) || e));
+    }
+    // Unified Host call: the dynamic-plugin Client half talks to the host via
+    // the harness RPC global (`host.call`); the official bundled Client half
+    // (plugin/client.js, no harness global) talks to the same-origin
+    // webServer HTTP endpoints registered by the Host half (/save-money/*).
+    const callHost = async (method, args) => {
+        if (typeof host !== 'undefined' && host && typeof host.call === 'function') {
+            return host.call(method, args);
+        }
+        const res = await fetch('/' + method, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: args === undefined ? undefined : JSON.stringify(args),
+        });
+        if (!res.ok) {
+            const err = new Error('save-money http ' + res.status);
+            err.status = res.status;
+            throw err;
+        }
+        return res.json();
+    };
+    // A profile-patch save remounts the Host row: its /save-money/* route is
+    // briefly unregistered and DSH answers POSTs through the static-resource
+    // fallback with 405. Retry that short reload window (and a status response
+    // that lands on the fallback page) before treating a save as failed.
+    const retryDelays = [150, 300, 600, 1000, 1500, 2000, 2000, 2000];
+    const retryHost = (method, args) => withRequestRetry(async () => {
+        const result = await callHost(method, args);
+        if (result && result.ok === false && isRetryableRequestError(result)) {
+            const err = new Error(String(result.error || 'configuration entry changed during reload'));
+            err.code = 'RETRYABLE_RESPONSE';
+            throw err;
+        }
+        return result;
+    }, retryDelays, (ms) => timer.timeout(ms));
+    // Detect the browser timezone, fall back to Beijing time
+    let detectedTz = 'Asia/Shanghai';
+    try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (tz && typeof tz === 'string' && tz.length > 0)
+            detectedTz = tz;
+    }
+    catch (e) { /* fall back to Beijing time */ }
+    // Client UI bound to the shared deps: the reactive translator reads
+    // currentLang at call time, so UI text follows the persisted language.
+    const ui = createUi({ t: translate, detectedTz, DSHButton });
+    let snapshot = { enabled: false, state: 'NORMAL', reason: null, window: null, minutesToPause: null, endWindowUntil: null, pauseRecord: null, config: null, balance: null };
+    // Optimistic UI state: every toggle updates the local snapshot immediately
+    // and is persisted in a coalesced background batch. saveError is displayed
+    // in the settings view; on failure the Host snapshot is re-read to roll back.
+    let saveError = '';
+    let localRevision = 0;
+    let confirmedRevision = 0;
+    const subscribers = new Set();
+    const publish = () => {
+        const state = { ...snapshot, saveError };
+        for (const fn of Array.from(subscribers)) {
+            try {
+                fn(state);
+            }
+            catch (e) { /* a stale UI subscriber must not break others */ }
+        }
+    };
+    let refreshSeq = 0;
+    // Last successful balance fetch (ms) — the balance is refreshed on user
+    // messages or every 5 minutes, not on every 30s poll.
+    let lastBalanceAt = 0;
+    // Backoff gate (ms epoch): after a balance failure/timeout we wait this
+    // long before trying again, so a failing upstream is never hammered every
+    // 30s (and a hung host call can never wedge the refresh loop).
+    let nextBalanceAttemptAt = 0;
+    const BALANCE_RETRY_MS = 5 * 60 * 1000;
+    // Browser-side hard timeout for one balance call, driven by the cordis
+    // timer service (the sandbox has no setTimeout global). A stuck host
+    // balance handler must fail this side quickly instead of wedging refresh.
+    const balanceWithTimeout = (p, ms, message) => {
+        const timeoutP = timer.timeout(ms).then(() => { throw new Error(message); });
+        return Promise.race([p, timeoutP]);
+    };
+    const refresh = async () => {
+        const seq = ++refreshSeq;
+        let dirty = false;
+        let got = false;
         try {
-            DSHButton = (require('@deepseek-ai/dsh-client-ui-primitives') || {}).Button;
+            const s = await retryHost('save-money/status');
+            if (seq === refreshSeq && s && typeof s === 'object') {
+                const keepOptimistic = confirmedRevision < localRevision;
+                const keepConfig = snapshot.config;
+                const keepEnabled = snapshot.enabled;
+                const prevBalance = snapshot.balance; // keep the last shown balance across polls
+                snapshot = s;
+                snapshot.balance = prevBalance;
+                if (keepOptimistic) {
+                    snapshot.config = keepConfig;
+                    snapshot.enabled = keepEnabled;
+                }
+                dirty = s.balanceDirty === true;
+                // Keep the UI language in sync with the displayed config choice
+                if (snapshot.config && typeof snapshot.config.lang === 'string')
+                    currentLang = resolveLang(snapshot.config.lang);
+                got = true;
+            }
         }
         catch (e) {
-            console.error('[save-money] ui-primitives unavailable, falling back to hand-drawn buttons: ' + String((e && e.message) || e));
+            console.error('[save-money] status poll failed: ' + String((e && e.message) || e));
         }
-        // Unified Host call: the dynamic-plugin Client half talks to the host via
-        // the harness RPC global (`host.call`); the official bundled Client half
-        // (plugin/client.js, no harness global) talks to the same-origin
-        // webServer HTTP endpoints registered by the Host half (/save-money/*).
-        const callHost = async (method, args) => {
-            if (typeof host !== 'undefined' && host && typeof host.call === 'function') {
-                return host.call(method, args);
-            }
-            const res = await fetch('/' + method, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: args === undefined ? undefined : JSON.stringify(args),
-            });
-            if (!res.ok)
-                throw new Error('save-money http ' + res.status);
-            return res.json();
-        };
-        // Detect the browser timezone, fall back to Beijing time
-        let detectedTz = 'Asia/Shanghai';
-        try {
-            const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-            if (tz && typeof tz === 'string' && tz.length > 0)
-                detectedTz = tz;
-        }
-        catch (e) { /* fall back to Beijing time */ }
-        // Client UI bound to the shared deps: the reactive translator reads
-        // currentLang at call time, so UI text follows the persisted language.
-        const ui = createUi({ t: translate, detectedTz, DSHButton });
-        let snapshot = { enabled: false, state: 'NORMAL', reason: null, window: null, minutesToPause: null, endWindowUntil: null, pauseRecord: null, config: null, balance: null };
-        // Last successful balance fetch (ms) — the balance is refreshed on user
-        // messages or every 5 minutes, not on every 30s poll.
-        let lastBalanceAt = 0;
-        // Backoff gate (ms epoch): after a balance failure/timeout we wait this
-        // long before trying again, so a failing upstream is never hammered every
-        // 30s (and a hung host call can never wedge the refresh loop).
-        let nextBalanceAttemptAt = 0;
-        const BALANCE_RETRY_MS = 5 * 60 * 1000;
-        // Browser-side hard timeout for one balance call, driven by the cordis
-        // timer service (the sandbox has no setTimeout global). A stuck host
-        // balance handler must fail this side quickly instead of wedging refresh.
-        const balanceWithTimeout = (p, ms, message) => {
-            const timeoutP = timer.timeout(ms).then(() => { throw new Error(message); });
-            return Promise.race([p, timeoutP]);
-        };
-        const refresh = async () => {
-            let dirty = false;
-            try {
-                const s = await callHost('save-money/status');
-                if (s && typeof s === 'object') {
-                    const prevBalance = snapshot.balance; // keep the last shown balance across polls
-                    snapshot = s;
-                    snapshot.balance = prevBalance;
-                    dirty = s.balanceDirty === true;
-                    // Keep the UI language in sync with the persisted config choice
-                    if (s.config && typeof s.config.lang === 'string')
-                        currentLang = resolveLang(s.config.lang);
-                }
-            }
-            catch (e) {
-                console.error('[save-money] status poll failed: ' + String((e && e.message) || e));
-            }
-            // Balance updates: on user messages (host sets balanceDirty when a
-            // llm/stream request arrives) or every 5 minutes — not on every poll.
-            // The host also gates the endpoint when the display is off.
+        if (seq !== refreshSeq)
+            return;
+        // Balance updates: on user messages (host sets balanceDirty when an
+        // llm/stream request arrives) or every 5 minutes — not on every poll.
+        // The host also gates the endpoint when the display is off.
+        const optimisticNow = confirmedRevision < localRevision;
+        if (!optimisticNow) {
             const BALANCE_MS = 5 * 60 * 1000;
             const nowMs = Date.now();
             const due = (!lastBalanceAt || nowMs - lastBalanceAt > BALANCE_MS) && nowMs >= nextBalanceAttemptAt;
             if (snapshot.config && snapshot.config.showBalance === true && (dirty || due)) {
                 try {
-                    const b = await balanceWithTimeout(callHost('save-money/balance'), 4000, 'balance call timeout');
+                    const b = await balanceWithTimeout(retryHost('save-money/balance'), 4000, 'balance call timeout');
                     // Only a successful response counts as "fetched": a failure keeps the
                     // previous value (or null) and leaves lastBalanceAt stale, so the next
                     // poll retries instead of waiting 5 minutes for the next refresh.
@@ -2071,80 +2347,107 @@ return {
                 lastBalanceAt = 0;
                 nextBalanceAttemptAt = 0;
             }
-        };
-        void refresh();
-        // Polling happens per mounted component (useSnap below, 30s) — the header
-        // entry is always mounted, so the snapshot stays fresh without an extra
-        // apply-level interval (which would double/triple the status traffic).
-        // useSnap returns [st, setSt]: components can refresh manually (button
-        // clicks reflect the new state immediately)
-        const useSnap = () => {
-            const [st, setSt] = React.useState({ ...snapshot });
-            React.useEffect(() => {
-                let alive = true;
-                const tick = async () => { await refresh(); if (alive)
-                    setSt({ ...snapshot }); };
-                void tick();
-                const stop = timer.interval(() => { void tick(); }, 30000);
-                return () => { alive = false; stop(); };
-            }, []);
-            return [st, setSt];
-        };
-        // Per-registration actions: doConfigure = RPC + immediate refresh.
-        // A failed configure (e.g. the harness restarted and the RPC is gone) must
-        // not leave the UI frozen on stale state: we still refresh + re-render so
-        // the checkbox reflects what the host actually persisted, and log the error
-        // instead of silently swallowing it.
-        const makeActions = (setSt) => ({
-            doConfigure: async (patch) => {
-                try {
-                    await callHost('save-money/configure', patch);
-                }
-                catch (e) {
-                    console.error('[save-money] configure failed: ' + String((e && e.message) || e));
-                }
-                try {
-                    await refresh();
-                }
-                catch (e) { }
-                setSt({ ...snapshot });
-            },
-            doEndWindow: async () => {
-                try {
-                    await callHost('save-money/end-window');
-                }
-                catch (e) {
-                    console.error('[save-money] end-window failed: ' + String((e && e.message) || e));
-                }
-                try {
-                    await refresh();
-                }
-                catch (e) { }
-                setSt({ ...snapshot });
-            },
+        }
+        if (seq === refreshSeq)
+            publish();
+    };
+    void refresh();
+    // Polling happens per mounted component (useSnap below, 30s) — the header
+    // entry is always mounted, so the snapshot stays fresh without an extra
+    // apply-level interval (which would double/triple the status traffic).
+    // Shared snapshot subscription: the header popover and the system settings
+    // page stay in sync after an optimistic toggle or a background refresh.
+    const useSnap = () => {
+        const [st, setSt] = React.useState({ ...snapshot, saveError });
+        React.useEffect(() => {
+            let alive = true;
+            const listener = (next) => { if (alive)
+                setSt(next); };
+            subscribers.add(listener);
+            setSt({ ...snapshot, saveError });
+            const tick = async () => { await refresh(); };
+            void tick();
+            const stop = timer.interval(() => { void tick(); }, 30000);
+            return () => { alive = false; subscribers.delete(listener); stop(); };
+        }, []);
+        return st;
+    };
+    // Configure queue: optimistic UI is immediate; rapid edits coalesce into
+    // one profile-patch save. The Host save itself can take a while because
+    // configEditor reconciles the profile, so never block the toggle on it.
+    const queue = createConfigureQueue({
+        send: (patch) => retryHost('save-money/configure', patch),
+        schedule: (fn, ms) => { timer.timeout(ms).then(() => fn()); },
+        debounceMs: 120,
+    });
+    const handleSaveResult = (rev, result) => {
+        if (result && result.ok === false) {
+            const message = String((result && result.error) || 'configure failed');
+            const hadOptimistic = localRevision !== 0 || confirmedRevision !== 0;
+            saveError = message;
+            localRevision = 0;
+            confirmedRevision = 0;
+            publish();
+            if (hadOptimistic)
+                void refresh();
+            return;
+        }
+        if (rev > confirmedRevision)
+            confirmedRevision = rev;
+        if (confirmedRevision >= localRevision) {
+            saveError = '';
+            publish();
+            void refresh();
+        }
+    };
+    const doConfigure = (patch) => {
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch))
+            return;
+        saveError = '';
+        localRevision++;
+        snapshot = applyOptimisticPatch(snapshot, patch);
+        if (snapshot.config && typeof snapshot.config.lang === 'string')
+            currentLang = resolveLang(snapshot.config.lang);
+        publish();
+        const rev = localRevision;
+        void queue.push(patch).then((result) => handleSaveResult(rev, result));
+    };
+    const makeActions = () => ({
+        doConfigure,
+        doEndWindow: async () => {
+            try {
+                await retryHost('save-money/end-window');
+            }
+            catch (e) {
+                console.error('[save-money] end-window failed: ' + String((e && e.message) || e));
+            }
+            try {
+                await refresh();
+            }
+            catch (e) { }
+        },
+    });
+    // ---- Main UI: session-header right-aligned area (status text + balance
+    //      + popovers + floating banner; rendered by src/ui/header.tsx) ----
+    slots.inject('conversation.session.header.utilities', () => slots.register({ name: 'conversation.session.header.utilities', id: 'save-money-status-text', order: 5 }, () => {
+        const st = useSnap();
+        const actions = makeActions();
+        // The header entry owns its popovers (settings, bar chart, balance
+        // card); refresh is passed in so opening the chart forces a fresh
+        // balance sample (the host 5-min sampler does not push updates).
+        return React.createElement(ui.HeaderEntry, {
+            st,
+            actions,
+            onRefresh: () => { void refresh(); },
         });
-        // ---- Main UI: session-header right-aligned area (status text + balance
-        //      + popovers + floating banner; rendered by src/ui/header.tsx) ----
-        slots.inject('conversation.session.header.utilities', () => slots.register({ name: 'conversation.session.header.utilities', id: 'save-money-status-text', order: 5 }, () => {
-            const [st, setSt] = useSnap();
-            const actions = makeActions(setSt);
-            // The header entry owns its popovers (settings, bar chart, balance
-            // card); refresh is passed in so opening the chart forces a fresh
-            // balance sample (the host 5-min sampler does not push updates).
-            return React.createElement(ui.HeaderEntry, {
-                st,
-                actions,
-                onRefresh: () => { void refresh(); },
-            });
-        }));
-        // ---- System settings page (settings.section, kept) ----
-        slots.inject('settings.section', () => slots.register({ name: 'settings.section', id: 'save-money', order: 25, label: translate('sectionLabel') }, () => {
-            const [st, setSt] = useSnap();
-            const actions = makeActions(setSt);
-            return React.createElement('div', { style: { padding: '12px' } }, React.createElement('h3', { style: { margin: '0 0 12px', fontSize: '15px' } }, translate('settingsHeading')), React.createElement(ui.SettingsView, { st, ...actions }));
-        }));
-    },
-};
+    }));
+    // ---- System settings page (settings.section, kept) ----
+    slots.inject('settings.section', () => slots.register({ name: 'settings.section', id: 'save-money', order: 25, label: translate('sectionLabel') }, () => {
+        const st = useSnap();
+        const actions = makeActions();
+        return React.createElement('div', { style: { padding: '12px' } }, React.createElement('h3', { style: { margin: '0 0 12px', fontSize: '15px' } }, translate('settingsHeading')), React.createElement(ui.SettingsView, { st, ...actions }));
+    }));
+}
     })();
     exports.apply = plugin.apply;
     exports.inject = plugin.inject;

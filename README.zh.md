@@ -31,7 +31,7 @@ DSH（DeepSeek Harness）**省钱插件** —— 自定义"暂停 / 继续"时�
 - **界面提醒**：顶部浮动横幅（即将暂停浅黄 / 已暂停浅红，含【结束本次省钱模式】按钮）+ 会话头部**唯一常驻入口**（Session log 旁，"省钱 · 🟢 工作中"彩色状态文字，点击展开设置），颜色随状态实时变化；
 - **时区支持**：IANA 时区下拉，浏览器自动探测、失败回退北京时间（+8）；UTC 等价投影校对（北京 09:00 == UTC 01:00）；
 - **一键 DeepSeek 策略**：去重追加高峰窗口（**08:58–12:02、13:58–18:02**，暂停提前 2 分钟、继续延后 2 分钟的边界余量），不自动启用，由你决定；旧版无余量窗口一键时自动升级；
-- **配置持久化**：所有设置自动落盘到工作区文件 `save-money.config.json`（已 gitignore），浏览器刷新、插件停用再激活后配置依然保留，启动时自动加载并（可选）对账恢复暂停中的目标；
+- **配置持久化到当前 profile**：设置保存在当前 profile 的 DSH patch YAML（`cordis.patch.yml` 或其 home 覆盖层）里，通过 DSH 的 `configEditor` 服务写回；各 profile 完全隔离，浏览器刷新、插件停用再激活后配置依然保留，启动时可选对账恢复暂停中的目标。不再使用工作区 JSON 或指针文件；
 - **账户余额显示（可选）**：勾选设置里的「显示余额」后，头部状态文字旁显示 DeepSeek 官方账户余额（货币符号自动识别、颜色随亮暗主题自适应）。默认关闭。配置了多个模型源（DeepSeek 官方 + 硅基流动、中转等）时，余额**跟随实际使用的模型**：最近一次真实请求跑在官方 DeepSeek 上就显示,否则隐藏（已采样的消费统计不会清除，切回 DeepSeek 后余额立即恢复显示）；
 - **消费统计**：开启余额显示后，后端每 5 分钟采样一次余额（288 个点覆盖最近 24 小时）。把鼠标悬停在余额上，即可看到**最近 1 小时 / 10 分钟 / 24 小时消费了多少钱**（充值、退款导致的余额回升显示为「+金额」）；
 - **消费柱形图（最近 8 小时、每 10 分钟一根）**：点击余额数字弹出图表。**外部消费归因**——本环境无任何模型活动但余额下降的窗口以**警示色**标记（悬停提示"本窗口无本环境活动，变动可能来自其他环境"），不会当成本环境消费，所以在其他机器用同一个 key 也不会出现"1 秒消费爆炸"的惊吓。**余额回升（充值/退款）不画柱、不拉伸 Y 轴**——轴只保留消费方向；被隐藏的回升窗口悬停时标注"余额回升（充值/退款），未计入消费分析"；
@@ -110,13 +110,13 @@ npm install
 cd plugin
 npm pack                    # 自动执行构建；产出插件包
 
-ls                          # 查看插件打包文件名，比如 dsh-save-money-1.4.4.tgz
+ls                          # 查看插件打包文件名，比如 dsh-save-money-1.6.0.tgz
 
 cd ~/app/deepseek-harness   # 这里改成你的 harness 目录（没有就先 clone，见下方「第 0 步」）
 
 pnpm dsh plugin --profile web remove dsh-save-money   # 如果之前安装过，这一步是卸载；没安装过可以跳过
 
-pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.4.4.tgz   # 文件名按上面 ls 的实际输出
+pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.6.0.tgz   # 文件名按上面 ls 的实际输出
 
 pnpm dsh --profile web      # 启动 DeepSeek Harness，可以看到本插件在右上角了
 ```
@@ -188,7 +188,7 @@ bundle 是一个很小的 `.tgz`，在一台机器上打出来，装到任何机
 cd dsh-save-money
 npm install             # 仅首次克隆需要（typescript 开发依赖）
 cd plugin
-npm pack                # 自动执行 prepare 构建；产出 dsh-save-money-1.4.4.tgz
+npm pack                # 自动执行 prepare 构建；产出 dsh-save-money-1.6.0.tgz
 ```
 
 `plugin/` 目录就是标准 bundle 结构：`package.json` 声明 `dsh.bundle.patch` 与 `dsh.client`，`cordis.patch.yml` 插入插件行，`index.js` 为 Host 模块，`client.js` 为浏览器界面 bundle。
@@ -196,16 +196,16 @@ npm pack                # 自动执行 prepare 构建；产出 dsh-save-money-1.
 **第 2 步——把 tgz 拷到目标机器**（scp / U 盘 / 任意方式；下面命令在打包机上、仓库目录的**上一级**执行，路径按实际调整）：
 
 ```sh
-scp dsh-save-money/plugin/dsh-save-money-1.4.4.tgz pi@<树莓派IP>:~/
+scp dsh-save-money/plugin/dsh-save-money-1.6.0.tgz pi@<树莓派IP>:~/
 ```
 
 **第 3 步——安装进 profile**（在目标机器上执行；首次运行会自动以 `@deepseek-ai/dsh-base` 初始化 profile）：
 
 ```sh
 # 源码运行 DSH（在 deepseek-harness 目录内）：
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.4.4.tgz
+pnpm dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
 # npx 启动（README「第 0 步-方式 A」）或已全局安装 dsh：任意目录都可执行
-npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.4.4.tgz
+npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
 ```
 
 > 两种命令效果一样，都是把 tgz 装进 `~/.dsh/profiles/web/node_modules/`。选你启动 DSH 用的那一种即可。
@@ -228,15 +228,15 @@ pnpm dsh --profile web                 # 若已有实例在跑，先 Ctrl+C 停�
 ```sh
 # 在打包机上：
 cd dsh-save-money && git pull && cd plugin && npm pack    # 产出新的 dsh-save-money-<新版本>.tgz
-scp dsh-save-money/plugin/dsh-save-money-1.4.4.tgz pi@<树莓派IP>:~/
+scp dsh-save-money/plugin/dsh-save-money-1.6.0.tgz pi@<树莓派IP>:~/
 
 # 在目标机器上：
 pnpm dsh plugin --profile web remove dsh-save-money
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.4.4.tgz
+pnpm dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
 pnpm dsh --profile web                # 重启，然后强制刷新浏览器
 ```
 
-你的设置会保留（存在 `save-money.config.json` 里，卸载/重装不会动它）。
+你的设置保存在当前 profile 的 patch 里（按 profile 隔离）；只要 profile patch 保留该配置行，卸载/重装不会丢。旧的 `save-money.config.json` / `~/.dsh/save-money-config-path.json` 不再被读取或写入。
 
 **卸载：**
 
@@ -285,16 +285,15 @@ DSH 会在约 0.1 秒内自动热替换插件（终端出现 `[hmr]` 日志）�
 
 ### 配置持久化（所有形态通用）
 
-插件把设置写入 `save-money.config.json`（已被 `.gitignore` 排除，不入库）：启动时自动加载，每次配置变更立即落盘。配置文件的位置按以下顺序自动查找（**第一个存在配置文件的目录胜出**）：
+设置保存在**当前 profile 的 DSH patch** 中——即 `~/.dsh/profiles/<profile>/cordis.patch.yml` 里本插件行的 config（若该行被 home 覆盖层接管，则由 `~/.dsh/cordis.patch.yml` 承载）。DSH base bundle 默认提供可选的 `configEditor` 服务：
 
-1. `~/.dsh/save-money-config-path.json` 指针文件记录的目录（上次实际使用的位置，重启后稳定恢复）；
-2. 当前会话的工作区目录；
-3. 所有以 `dsh-save-money` 结尾的会话工作区目录（多个时取最新的）；
-4. DSH 启动目录本身（`process.cwd()`，官方安装形态）；
-5. DSH 启动目录的**同级** `dsh-save-money` 目录（即 README 安装教程的布局：`~/app/deepseek-harness` 与 `~/app/dsh-save-money` 并排）；
-6. 最后兜底：`sandboxPolicy.workspaceRoot`（DSH 安装目录）。
-
-全新安装（任何位置都没有配置文件）时，插件会优先把配置写到**仓库目录**（第 4 / 5 步命中的 `dsh-save-money` 目录），而不是污染 DSH 安装目录；写入成功后自动在 `~/.dsh/` 记录指针，此后重启都会从同一位置加载。删除配置文件即恢复默认设置。
+- **读取**：Loader 先用插件导出的 schemastery `Config` 校验本插件行的配置并补齐默认值，再把 volatile 引用传给 `apply(ctx, config)`；插件每次操作读取引用的当前值。语义校验（IANA 时区、窗口重叠、星期范围等）仍由配置控制器完成。
+- **写入**：界面会立即反馈每次变更，并把快速连续修改合并成一个 120 毫秒窗口内的批次（后台串行队列），再调用 `ctx.configEditor.edit(entry, ...)` 原子更新当前 profile 的 patch。所有运行时字段都声明了 `.volatile()`，Loader 会把新值提交到运行中插件的稳定引用并触发 `loader/volatile-update`，**不会重挂插件**——定时器、`/save-money/*` 路由以及内存里的暂停/结束窗口状态都会保留。Host 会立即按新配置重新计算请求闸门与目标冻结/解冻状态（禁用时也会解冻）。其他重载原因造成的短暂 404/405/网络失败仍会先退避重试，重试耗尽后才判定保存失败。值未变化时直接跳过保存；校验或保存失败时界面回滚到 Host 状态，并在设置面板显示错误；找不到/多行匹配、编辑器不可用或校验失败都会返回失败，绝不假装已保存。
+- **隔离**：每个 profile 使用自己的 patch 与 `documentPath`，没有共享指针文件；从 profile patch 删除本插件配置行即恢复默认设置。
+- **没有 configEditor 时**：插件仍按行配置/默认值加载运行（`save_money_status` 里 `configEditorAvailable: false`、`configPath: null`），但配置写入会返回 `{ ok: false, error }`。
+- **旧文件**：`save-money.config.json` 与 `~/.dsh/save-money-config-path.json` **不再被读取或写入**，也不影响运行中的插件。不提供自动 JSON→patch 迁移（避免跨 profile 串配置）；请在设置页或用 `save_money_configure` 重新应用一次设置。
+- **诊断**：`save_money_status` 的 `configPath` / `configDir` 返回当前 profile 的真实 patch 路径与目录（`configEditor` 不可用时为 `null`），并报告 `instanceId`（配置热更新前后保持不变）和 `configVolatile`（配置是否由 Loader 以 volatile 引用传入）。
+- **不可编辑的行**：由 home patch 或命令行 overlay 添加的行无法通过 `configEditor` 保存（DSH 限制），此时 configure 会返回编辑器的错误且不改动 patch。
 
 ### 故障排查
 
@@ -304,7 +303,7 @@ DSH 会在约 0.1 秒内自动热替换插件（终端出现 `[hmr]` 日志）�
 | 插件加载失败，报 `ReferenceError: harness is not defined` | 使用的是 **v1.2.2 之前**的构建（官方形态在 v1.2.2 修复）。重新构建（`npm run prepare`）、重新打包安装后重启。 |
 | 安装后没有状态文字 / 横幅 / 设置页 | **完全重启 DSH**（Ctrl+C 停掉再启动）并**强制刷新浏览器**（Ctrl+Shift+R）——界面在启动时发现。若仍不出现，说明是 **v1.2.4 之前**的构建——请升级。 |
 | 界面显示了，但**「启用」勾选不上 / 设置点不动** | 使用的是 **v1.2.5 之前**的构建——旧版插件可能早于 Web 服务就绪，界面请求到达不了插件。升级到 v1.2.5 及以上并重启。 |
-| 配置文件在哪？ | 按上述 6 级候选自动解析（优先会话工作区 / 仓库目录，指针文件 `~/.dsh/save-money-config-path.json` 记录上次位置）。删除它即恢复默认设置。 |
+| 配置文件在哪？ | 在当前 profile 的 patch 里，`save_money_status` 的 `configPath` / `configDir` 会给出真实路径（通常是 `~/.dsh/profiles/<profile>/cordis.patch.yml`；home 覆盖层则在 `~/.dsh/cordis.patch.yml`）。旧的 `save-money.config.json` / 指针文件已被忽略。 |
 
 ---
 
@@ -338,6 +337,6 @@ DSH 会在约 0.1 秒内自动热替换插件（终端出现 `[hmr]` 日志）�
 
 ## 文档与许可
 
-- **仓库结构**：`src/core.ts`（纯逻辑，单测覆盖）/ `src/host.ts` / `src/client.ts`（TypeScript 插件源码，单源）、`tests/`（单元测试，`npm test`）、`scripts/build.js`（TS → JS 插件函数体）、`scripts/typecheck.js`（类型检查）、`scripts/make-plugin.js`（官方 bundle 生成器）、`plugin/`（bundle：`package.json` + `cordis.patch.yml` + `index.js` + `client.js`）、`cordis.patch.yml`（快速试用 overlay）、`package.json` / `tsconfig.json`（构建与类型配置）、`dist/`（构建产物，gitignored）、`save-money.config.json`（运行时配置，gitignored）
+- **仓库结构**：`src/core.ts`（纯逻辑，单测覆盖）/ `src/host.ts` / `src/client.ts`（TypeScript 插件源码，单源）、`tests/`（单元测试，`npm test`）、`scripts/build.js`（TS → JS 插件函数体）、`scripts/typecheck.js`（类型检查）、`scripts/make-plugin.js`（官方 bundle 生成器）、`plugin/`（bundle：`package.json` + `cordis.patch.yml` + `index.js` + `client.js`）、`cordis.patch.yml`（快速试用 overlay）、`package.json` / `tsconfig.json`（构建与类型配置）、`dist/`（构建产物，gitignored）；配置保存在 profile patch，不再使用工作区 JSON 文件
 - **国际化**：UI 文案在 `src/client.ts` 的 `I18N` 字典（10 种语言：zh、zh-TW、en、de、fr、es、it、pt、ja、ko），语言随浏览器自动检测，也可手动选择（自动 + 10 种），选择随配置持久化
 - **许可证**：MIT（见 [`LICENSE`](./LICENSE)）

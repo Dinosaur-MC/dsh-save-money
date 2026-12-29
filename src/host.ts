@@ -3,16 +3,18 @@
  * code.host and the official plugin/index.js bundle form).
  *
  * Time-window scheduling + goal freeze/resume + PauseRecord + tools + RPC.
- * Dependencies: timer (injected), agents / goals / fs (optional via ctx.get).
+ * Dependencies: timer service (std:timer on 0.4-alpha.2+, timer on <=0.3),
+ * agents / goals / fs (optional via ctx.get).
  * The request-level gate (user requirement: "paused = no API requests at
  * all") lives in src/gate.ts; Goals.pause is the second layer (turn-boundary
  * freeze, state preserved).
  *
- * Config persistence: written to the workspace save-money.config.json,
- * surviving refresh/restart. The workspace root is resolved AT RUNTIME from
- * the sandboxPolicy service (ctx.get('sandboxPolicy').workspaceRoot) — no
- * machine path is ever hard-coded, so the plugin works from any
- * checkout/workspace.
+ * Config: the Loader hands the row config to apply(ctx, config). Saves go
+ * through DSH's optional configEditor service (ctx.configEditor.edit), which
+ * writes the active profile's patch YAML (cordis.patch.yml) or its home
+ * override — per-profile and without workspace JSON/pointer files. The
+ * service is optional: without it the plugin still runs with the row config
+ * and reports a clear save error.
  */
 
 // --- Type-only declarations (erased at build time) ---
@@ -46,10 +48,45 @@ interface CtxLike {
   on(event: string, listener: (...args: any[]) => any, opts?: any): () => void
   effect(fn: () => void | (() => void)): void
   inject?(deps: string[], callback: (ctx: any) => void): any
-  timer: {
+  fiber?: { entry?: any }
+  timer?: {
     timeout(fn: () => void, ms: number): any
     interval(fn: () => void, ms: number): any
   }
+}
+
+/** Timer service key compatibility: <=0.3 uses timer, 0.4-alpha.2+ uses std:timer. */
+function readTimerService(target: any, key: string): any {
+  try {
+    const svc = target && typeof target.get === 'function' ? target.get(key) : undefined
+    if (svc) return svc
+  } catch (e) { /* service lookup may be unavailable in a sandbox */ }
+  try {
+    if (key === 'std:timer' && target.std && target.std.timer) return target.std.timer
+    if (key === 'timer' && target.timer) return target.timer
+  } catch (e) { /* direct service reads require inject on newer Cordis */ }
+  return undefined
+}
+
+/** Run start() now if a timer service is ready, otherwise when either key appears. */
+function waitForTimerService(rootCtx: any, start: (ctx: any, timer: any) => void): boolean {
+  const direct = readTimerService(rootCtx, 'std:timer') || readTimerService(rootCtx, 'timer')
+  if (direct) {
+    start(rootCtx, direct)
+    return true
+  }
+  if (!rootCtx || typeof rootCtx.inject !== 'function') return false
+  let started = false
+  const ready = (sub: any, key: string) => {
+    if (started) return
+    const timer = readTimerService(sub, key)
+    if (!timer) return
+    started = true
+    start(sub, timer)
+  }
+  rootCtx.inject(['std:timer'], (sub: any) => ready(sub, 'std:timer'))
+  rootCtx.inject(['timer'], (sub: any) => ready(sub, 'timer'))
+  return true
 }
 
 // --- Pure helpers inlined from src/core.ts, src/balance-history.ts,
@@ -59,7 +96,7 @@ interface CtxLike {
 declare function wallClock(tz: string, date: Date): WallClock
 declare function parseHHMM(s: string): number | null
 declare function wallToUTC(tz: string, y: number, mo: number, d: number, hhmm: number): number
-declare function createConfig(deps: any): any
+declare function createConfig(initialRaw: any, deps: any): any
 declare function computeRawState(now: Date, input: any): RawState
 declare function windowKey(w: TimeWindow, tz: string): string
 // Host sub-modules (inlined at build time; factories share the state object
@@ -76,17 +113,56 @@ declare function registerHttpEndpoints(ws: any, deps: any): (() => void) | void
 declare function createToolRegistrar(deps: any): void
 
 return {
-  inject: ['timer'],
-  apply(ctx: CtxLike) {
-    // ---- Config (moved to src/config.ts) ----
-    // The config controller owns defaults, validation, load/persist and the
-    // workspace resolver; `cfg` below is its live config object.
+  inject: [],
+  apply(rootCtx: CtxLike, config?: any) {
+    // Volatile config changes are instance-local Loader events. Register the
+    // listener as soon as apply runs (even if the timer service arrives late),
+    // and forward to the running instance's config controller + state machine.
+    let onVolatileUpdate: ((paths?: any) => void) | undefined
+    const listener = (paths?: any) => {
+      if (!onVolatileUpdate) return
+      try { onVolatileUpdate(paths) } catch (e: any) {
+        console.error('[save-money] volatile update handler failed: ' + String((e && e.message) || e))
+      }
+    }
+    try {
+      if (typeof rootCtx.on === 'function') {
+        if (typeof rootCtx.effect === 'function') {
+          rootCtx.effect(() => rootCtx.on('loader/volatile-update', listener))
+        } else {
+          rootCtx.on('loader/volatile-update', listener)
+        }
+      }
+    } catch (e: any) {
+      console.error('[save-money] could not subscribe to volatile config updates: ' + String((e && e.message) || e))
+    }
+    const start = (ctx: any, timer: any) => applyWithTimer(ctx, timer, config, (handler: any) => { onVolatileUpdate = handler })
+    if (!waitForTimerService(rootCtx, start)) {
+      console.error('[save-money] host apply aborted: timer service unavailable')
+    }
+  },
+}
+
+function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: any, bindVolatile?: (handler: (paths?: any) => void) => void) {
+    // ---- Config (src/config.ts) ----
+    // The Loader passes this row's config to apply(ctx, config); the config
+    // controller owns defaults/validation and saves through the optional
+    // configEditor service. `cfg` below is its live config object.
     const getFs = (): any => ctx.get('fs')
-    const getSessions = (): any => ctx.get('sessions')
-    const getAgents = (): any => ctx.get('agents')
-    const getSandboxPolicy = (): any => ctx.get('sandboxPolicy')
-    const cfgRef = createConfig({
-      getFs, getSessions, getAgents, getSandboxPolicy,
+    let injectedEditor: any = undefined
+    const getConfigEditor = (): any => {
+      try {
+        const svc = ctx.get('configEditor')
+        if (svc) return svc
+      } catch (e) { /* optional service lookup */ }
+      return injectedEditor
+    }
+    const getEntry = (): any => {
+      try { return ctx.fiber && ctx.fiber.entry } catch (e) { return undefined }
+    }
+    const cfgRef = createConfig(initialConfig, {
+      getConfigEditor,
+      getEntry,
       // Wake suspended requests whenever a config change opens the gate
       // (disable / window change / re-enable). Late-bound: the gate is
       // created below; the callback runs at apply time, after this apply().
@@ -95,8 +171,11 @@ return {
       },
     })
     const cfg = cfgRef.cfg
-    const applyConfig = (patch: any) => {
-      const r = cfgRef.apply(patch)
+    // Stable identity of this apply() instance (diagnostics + hot-update
+    // verification): a volatile config edit must leave it unchanged.
+    const instanceId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
+    const applyConfig = async (patch: any) => {
+      const r = await cfgRef.apply(patch)
       // Re-activation resets the one-shot "end this save mode" state: when
       // `enabled` goes false -> true, the user gets a deterministic way to
       // re-arm saving money (e.g. after skipping a window during a test).
@@ -107,10 +186,10 @@ return {
           console.log('[save-money] re-enabled: end-this-save-mode state reset')
         }
       }
+      if (r && r.ok) applyRuntimeConfigChange()
       return r
     }
     const snapshot = () => cfgRef.snapshot()
-    const loadConfig = () => cfgRef.load()
     const unwrap = (args: any) => (args && typeof args === 'object' && args.arguments && typeof args.arguments === 'object' ? args.arguments : args)
     // "End this save mode" state — one-shot, in-memory only (never persisted):
     // applies to the exact window it was invoked for (matched by key), expires
@@ -189,6 +268,31 @@ return {
       },
     })
     gate.install()
+    /**
+     * Apply a config change to the live state machine immediately: release the
+     * gate when the new config leaves it open, then freeze/unfreeze goals
+     * according to the new window state (also covers disable -> unfreeze).
+     */
+    function applyRuntimeConfigChange() {
+      try {
+        if (!gate.gateClosedAt(new Date())) gate.wakeGateWaiters()
+        onTick(new Date())
+      } catch (e: any) {
+        console.error('[save-money] applying config change failed: ' + String((e && e.message) || e))
+      }
+    }
+    if (bindVolatile) {
+      bindVolatile((_paths?: any) => {
+        let changed = false
+        try {
+          changed = cfgRef.syncFromLive()
+        } catch (e: any) {
+          console.error('[save-money] volatile config sync failed: ' + String((e && e.message) || e))
+          return
+        }
+        if (changed) applyRuntimeConfigChange()
+      })
+    }
     // Unload: restore any goals this plugin froze (fail-open, never hang).
     ctx.effect(() => {
       return () => {
@@ -199,31 +303,40 @@ return {
       }
     })
 
+    // One-shot guards shared by the boot timer and late-service callbacks.
+    let historyLoadStarted = false
+    let didBootReconcile = false
+    function loadTrackerOnce() {
+      if (historyLoadStarted) return
+      historyLoadStarted = true
+      void tracker.load()
+    }
+
     // ---------- Startup reconciliation + owned timers ----------
-    // ctx.timer.timeout/interval are fiber effects cleaned up automatically on
+    // timer.timeout/interval are fiber effects cleaned up automatically on
     // dispose, but hot-updates (run/update) must not rely on that: save both
     // disposers and call them explicitly in the unload effect, so a repeated
     // update can never leak a 60s tick or a boot timeout.
     ctx.effect(() => {
-      const boot = ctx.timer.timeout(() => {
-        // Load the persisted config first, then run startup reconciliation.
-        // Balance history loads in parallel (keyId-gated; independent of config).
-        void loadConfig().then(() => {
-          if (cfg.reconcileOnStart) {
-            const r = goals.reconcile()
-            if (r.restored > 0) console.log('[save-money] startup reconcile restored ' + r.restored + ' goal(s)')
-          }
-        })
-        void tracker.load()
+      const boot = timer!.timeout(() => {
+        // Row config already arrived through apply(); run startup reconciliation
+        // and load the account balance history (keyId-gated, independent of config).
+        if (cfg.reconcileOnStart && !didBootReconcile) {
+          didBootReconcile = true
+          const r = goals.reconcile()
+          if (r.restored > 0) console.log('[save-money] startup reconcile restored ' + r.restored + ' goal(s)')
+        }
+        loadTrackerOnce()
       }, 100)
-      const tick = ctx.timer.interval(() => {
+      const tick = timer!.interval(() => {
         try {
           // Fallback release: whenever the gate is open (window ended /
           // disabled / end-window active) wake the waiters — this MUST run
           // before the enabled check, so disabling also releases waiters and
           // suspended requests never hang forever.
           if (!gate.gateClosedAt(new Date())) gate.wakeGateWaiters()
-          if (!cfg.enabled) return
+          // Run the state machine even while disabled so a disable during a
+          // paused window still unfreezes goals instead of leaving them stuck.
           onTick(new Date())
         } catch (e: any) {
           // A timer callback is a host callback: an escaping exception would
@@ -237,23 +350,18 @@ return {
         }
       }
     })
-    // fs may activate AFTER the 100ms boot timer on compositions where the
-    // save-money row precedes the base bundle's fs-sandbox row. Wait for the
-    // service and run the same boot load + reconcile then — loadConfig is
-    // idempotent, so the second run only fills the gap of the first attempt.
+    // Optional services arrive late on some compositions. configEditor is
+    // OPTIONAL (never in the main inject): track it when it appears so saves
+    // work even if this row activated before it.
     if (typeof ctx.inject === 'function') {
       // Bind keeps `this` (the ctx) when Cordis calls the returned inject
       // function, and gives the closure a non-optional reference so the
       // strict-null check in the delayed callback is satisfied.
       const inject: (deps: string[], callback: (sub: any) => void) => any = ctx.inject.bind(ctx)
-      ctx.effect(() => inject(['fs'], (sub: any) => {
-        sub.effect(() => {
-          void loadConfig().then(() => {
-            if (cfg.reconcileOnStart) {
-              const r = goals.reconcile()
-              if (r.restored > 0) console.log('[save-money] late-fs reconcile restored ' + r.restored + ' goal(s)')
-            }
-          })
+      ctx.effect(() => inject(['configEditor'], (sub: any) => {
+        try { injectedEditor = sub && typeof sub.get === 'function' ? sub.get('configEditor') : undefined } catch (e) { /* optional */ }
+        sub.effect(() => () => {
+          if (injectedEditor) injectedEditor = undefined
         })
       }))
     }
@@ -268,12 +376,15 @@ return {
         reason: st.reason || null,
         gate: gate.gateClosedAt(now) ? 'closed' : 'open',
         gateInstalled: gate.gateInstalled,
-        // Diagnostics (runtime workspace resolution) — helps verify where the
-        // config file is loaded from / persisted to. resolveWorkspaceRoot is
-        // async (pointer + fs probes), so report the last resolved value.
-        workspaceRoot: cfgRef.resolvedConfigDir || cfgRef.defaultWorkspaceRoot,
+        // Config diagnostics: the active profile's patch path (or null when
+        // the optional configEditor service is unavailable). Never a
+        // workspace JSON/pointer path.
         configLoaded: cfgRef.configLoaded,
-        configPath: cfgRef.configPath,
+        configPath: cfgRef.configPath || null,
+        configDir: cfgRef.configDir || null,
+        configEditorAvailable: cfgRef.configEditorAvailable,
+        instanceId,
+        configVolatile: !!cfgRef.hasLiveConfig,
         nowUTC: now.toISOString(),
         nowLocal: String(now),
         busy: col.ok ? (col.tasks.length > 0) : null,
@@ -375,6 +486,22 @@ return {
     // when off, the query reports unavailable so the UI hides the balance.
     // Every failure returns ok:false and never throws.
     const tracker = createBalanceTracker(ctx, S, { getFs, getCfg: () => cfg, sandbox: !!harnessApi })
+    // Pick up a late fs for the balance history (the config no longer depends
+    // on fs). Registered after tracker creation so an immediately-ready fs
+    // never touches tracker before initialization.
+    if (typeof ctx.inject === 'function') {
+      const inject: (deps: string[], callback: (sub: any) => void) => any = ctx.inject.bind(ctx)
+      ctx.effect(() => inject(['fs'], (sub: any) => {
+        sub.effect(() => {
+          loadTrackerOnce()
+          if (cfg.reconcileOnStart && !didBootReconcile) {
+            didBootReconcile = true
+            const r = goals.reconcile()
+            if (r.restored > 0) console.log('[save-money] late-fs reconcile restored ' + r.restored + ' goal(s)')
+          }
+        })
+      }))
+    }
     // Unload: force-flush the dirty history (async best-effort).
     ctx.effect(() => {
       return () => {
@@ -384,7 +511,7 @@ return {
     // Backend 5-minute sampler: only while the balance display is on
     // (skipped when off — no upstream requests are produced).
     ctx.effect(() => {
-      const dispose = ctx.timer.interval(() => {
+      const dispose = timer!.interval(() => {
         if (cfg.showBalance) void tracker.sample()
       }, 300000)
       return () => {
@@ -394,7 +521,7 @@ return {
     // Write throttle: same 5-minute cadence as the sampler; only writes when
     // dirty (less disk IO).
     ctx.effect(() => {
-      const dispose = ctx.timer.interval(() => {
+      const dispose = timer!.interval(() => {
         if (S.historyDirty) void tracker.persist()
       }, 300000)
       return () => {
@@ -414,5 +541,4 @@ return {
       onTick: () => { onTick(new Date()) },
       endWindowHandler,
     })
-  },
 }

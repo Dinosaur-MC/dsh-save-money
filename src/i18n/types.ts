@@ -30,6 +30,7 @@ export interface Dict {
   presetAdded: string
   applyFailed: string
   savedMsg: string
+  saveFailed: string
   enable: string
   timezone: string
   language: string

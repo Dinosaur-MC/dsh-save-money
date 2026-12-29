@@ -255,6 +255,8 @@ export function createSettingsView(deps: any) {
       st.endWindowUntil ? React.createElement('div', { style: { margin: '6px 0 10px', fontSize: '12px', color: 'var(--dsw-alias-state-success-primary)', fontWeight: 600 } },
         t('endWindowActive', { a: st.window ? st.window.pauseAt : '', b: st.window ? st.window.resumeAt : '', c: st.window ? st.window.resumeAt : '' })) : null,
       msg ? React.createElement('div', { style: { margin: '8px 0', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, msg) : null,
+      st.saveError ? React.createElement('div', { role: 'alert', style: { margin: '8px 0', fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } },
+        t('saveFailed') + String(st.saveError)) : null,
       // Enable + balance display share one row (two compact switches).
       React.createElement('div', { style: { margin: '8px 0', display: 'flex', alignItems: 'center', gap: '18px', flexWrap: 'wrap' } },
         switchRow(t('enable'), !!st.enabled, (v: boolean) => void doConfigure({ enabled: v })),
@@ -307,8 +309,8 @@ export function createSettingsView(deps: any) {
           }),
       )),
       // Language: auto (follow the browser) by default; manual choices are
-      // persisted into the host config (save-money.config.json, `lang` field)
-      // so they survive refresh/restart in every plugin form.
+      // persisted into the active profile's patch (configEditor) so it
+      // survives refresh/restart in every plugin form.
       row(t('language'), React.createElement('select', {
         value: langSel,
         onChange: (e: any) => {

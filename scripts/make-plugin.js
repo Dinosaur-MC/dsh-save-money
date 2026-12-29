@@ -37,20 +37,27 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 // ---------- Host half: plugin/index.js ----------
 const src = readFileSync(join(root, 'dist', 'host.js'), 'utf8')
 
-// Dynamic-plugin body: core helpers (inlined) + `return { inject: ['timer'],
-// apply(ctx) { ... } }` → standard module: core helpers stay top-level,
-// `export function apply(ctx) { ... }`.
+// Dynamic-plugin body: core helpers (inlined) + `return { inject: [],
+// apply(rootCtx, config) { ... } }` → standard module: helpers stay
+// top-level, `export function apply(rootCtx, config) { ... }`.
 let body = src
-  .replace(/^\/\*\*[\s\S]*?\*\/\s*/, '') // drop the dynamic-plugin header comment (the generated file carries its own)
-  .replace(/\nreturn \{\s*\n\s*inject: \['timer'\],\s*\n\s*apply\(ctx\) \{/, '\nexport function apply(ctx) {')
+  .replace(/^(?:"use strict";\s*)?\/\*\*[\s\S]*?\*\/\s*/, '') // drop optional strict pragma + dynamic-plugin header comment
+  .replace(/\nreturn \{\s*\n\s*inject: \[\]\s*,\s*\n\s*apply\(rootCtx(?:, config)?\) \{/, '\nexport function apply(rootCtx, config) {')
   .trimEnd()
 
 // The original object literal tail `    },\n};` (apply close + object close +
-// comma + semicolon, at any indent) → function body tail `    }`
-body = body.replace(/\n(\s*)\},\n\};\s*$/, '\n$1}')
+// comma + semicolon, at any indent) → function body tail `    }`.
+// applyWithTimer (if any) follows the exported apply function.
+const applyWithIdx = body.indexOf('\nfunction applyWithTimer')
+if (applyWithIdx >= 0) {
+  const head = body.slice(0, applyWithIdx).replace(/\n(\s*)\},\n\};\s*$/, '\n$1}')
+  body = head + body.slice(applyWithIdx)
+} else {
+  body = body.replace(/\n(\s*)\},\n\};\s*$/, '\n$1}')
+}
 
-if (body.includes('export function apply(ctx)') === false) {
-  throw new Error('conversion failed: apply(ctx) wrapper not found in dist/host.js')
+if (body.includes('export function apply(rootCtx, config)') === false) {
+  throw new Error('conversion failed: apply(rootCtx, config) wrapper not found in dist/host.js')
 }
 
 const hostOut = `/**
@@ -65,17 +72,23 @@ const hostOut = `/**
  */
 
 export const name = 'dsh-save-money'
-export const inject = ['timer']
+export const inject = []
+export { Config } from './schema.js'
 
 ${body}
 `
 writeFileSync(join(root, 'plugin', 'index.js'), hostOut)
 console.log('[make-plugin] wrote plugin/index.js')
 
+// ---------- Loader Config schema (volatile fields -> no remount) ----------
+const schemaSrc = readFileSync(join(root, 'dist', 'schema.js'), 'utf8')
+writeFileSync(join(root, 'plugin', 'schema.js'), schemaSrc)
+console.log('[make-plugin] wrote plugin/schema.js')
+
 // ---------- Client half: plugin/client.js ----------
 const clientSrc = readFileSync(join(root, 'dist', 'client.js'), 'utf8')
 const clientBody = clientSrc
-  .replace(/^\/\*\*[\s\S]*?\*\/\s*/, '') // drop the dynamic-plugin header comment
+  .replace(/^(?:"use strict";\s*)?\/\*\*[\s\S]*?\*\/\s*/, '') // drop optional strict pragma + dynamic-plugin header comment
   .trimEnd()
 
 // The browser bundle is a factory registered with window.__ModuleLoader__
@@ -126,6 +139,9 @@ pkg.dsh = {
 }
 if (!pkg.files || pkg.files.indexOf('client.js') < 0) {
   pkg.files = [...(pkg.files || []), 'client.js']
+}
+if (pkg.files.indexOf('schema.js') < 0) {
+  pkg.files = [...pkg.files, 'schema.js']
 }
 writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n')
 console.log('[make-plugin] updated plugin/package.json (exports["./client"] + dsh.client)')

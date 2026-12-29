@@ -6,6 +6,8 @@
  *   - src/core.ts         → dist/core.js         (ESM module; unit-tested)
  *   - src/balance-host.ts → dist/balance-host.js (ESM module; unit-tested)
  *   - src/balance-client.ts → dist/balance-client.js (ESM module; unit-tested)
+ *   - src/config-client.ts → dist/config-client.js (ESM module; unit-tested)
+ *   - src/schema.ts       → dist/schema.js       (ESM Loader Config schema; copied to plugin/)
  *   - src/host.ts         → dist/host.js   (plugin body; core + balance + config + state + sub-modules inlined)
  *   - src/client.ts       → dist/client.js (plugin body; core + balance-client + i18n + ui inlined)
  *
@@ -72,6 +74,11 @@ function stripExports(js) {
     .replace(/^export /gm, '')
 }
 
+/** Keep generated bundles free of trailing horizontal whitespace. */
+function cleanLines(js) {
+  return js.replace(/[ \t]+$/gm, '')
+}
+
 mkdirSync(distDir, { recursive: true })
 
 // Plugin version for the client footer (replaces the '__VERSION__' placeholder
@@ -87,6 +94,8 @@ const balanceHistory = transpile('balance-history')
 const balanceBars = transpile('balance-bars')
 const balanceHost = transpile('balance-host')
 const balanceClient = transpile('balance-client')
+const configClient = transpile('config-client')
+const schema = transpile('schema')
 const config = transpile('config')
 const state = transpile('state')
 writeFileSync(join(distDir, 'core.js'), core, 'utf8')
@@ -94,6 +103,8 @@ writeFileSync(join(distDir, 'balance-history.js'), balanceHistory, 'utf8')
 writeFileSync(join(distDir, 'balance-bars.js'), balanceBars, 'utf8')
 writeFileSync(join(distDir, 'balance-host.js'), balanceHost, 'utf8')
 writeFileSync(join(distDir, 'balance-client.js'), balanceClient, 'utf8')
+writeFileSync(join(distDir, 'config-client.js'), configClient, 'utf8')
+writeFileSync(join(distDir, 'schema.js'), cleanLines(schema), 'utf8')
 writeFileSync(join(distDir, 'config.js'), config, 'utf8')
 writeFileSync(join(distDir, 'state.js'), state, 'utf8')
 console.log('[build] core.ts -> dist/core.js (' + core.length + ' bytes)')
@@ -101,6 +112,8 @@ console.log('[build] balance-history.ts -> dist/balance-history.js (' + balanceH
 console.log('[build] balance-bars.ts -> dist/balance-bars.js (' + balanceBars.length + ' bytes)')
 console.log('[build] balance-host.ts -> dist/balance-host.js (' + balanceHost.length + ' bytes)')
 console.log('[build] balance-client.ts -> dist/balance-client.js (' + balanceClient.length + ' bytes)')
+console.log('[build] config-client.ts -> dist/config-client.js (' + configClient.length + ' bytes)')
+console.log('[build] schema.ts -> dist/schema.js (' + schema.length + ' bytes)')
 console.log('[build] config.ts -> dist/config.js (' + config.length + ' bytes)')
 console.log('[build] state.ts -> dist/state.js (' + state.length + ' bytes)')
 
@@ -129,7 +142,7 @@ const hostWithCore = hostJs.slice(0, idx)
   + '\n' + stripExports(transpile('host-http'))
   + '\n' + stripExports(transpile('host-tools'))
   + hostJs.slice(idx)
-writeFileSync(join(distDir, 'host.js'), hostWithCore, 'utf8')
+writeFileSync(join(distDir, 'host.js'), cleanLines(hostWithCore), 'utf8')
 console.log('[build] host.ts -> dist/host.js (core + balance + config + state + sub-modules inlined, ' + hostWithCore.length + ' bytes)')
 
 // dist/client.js — plugin body with core + balance-client helpers inlined
@@ -142,6 +155,7 @@ if (clientIdx < 0) {
 const clientWithCore = clientJs.slice(0, clientIdx)
   + '\n' + stripExports(core)
   + stripExports(balanceClient)
+  + stripExports(configClient)
   // i18n: locale dicts first (same-scope consts), then the aggregator that
   // merges them and exports detectLang/resolveLang/t.
   + I18N_LOCALES.map((l) => stripExports(transpile('i18n/' + l.replace(/\.ts$/, '')))).join('\n')
@@ -149,5 +163,5 @@ const clientWithCore = clientJs.slice(0, clientIdx)
   // Client UI: sub-factories first, composition root last.
   + UI_FILES.map((f) => '\n' + stripExports(transpile(f))).join('')
   + clientJs.slice(clientIdx)
-writeFileSync(join(distDir, 'client.js'), clientWithCore, 'utf8')
+writeFileSync(join(distDir, 'client.js'), cleanLines(clientWithCore), 'utf8')
 console.log('[build] client.ts -> dist/client.js (core + balance-client + i18n + ui inlined, ' + clientWithCore.length + ' bytes)')

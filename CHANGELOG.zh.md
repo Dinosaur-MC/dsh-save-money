@@ -4,6 +4,55 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.6.0] — 2026-12-30
+
+### 变更
+
+- **配置原地热更新，不再重挂插件**：`plugin/index.js` 现在导出 schemastery `Config` schema（打包为 `plugin/schema.js`，运行时依赖 `@deepseek-ai/schemastery`）。全部运行时字段——`enabled`、`timezone`、`warnMinutes`、`windows`、`reconcileOnStart`、`lang`、`showBalance`、`modelApply`、`activeDays`——都声明为 `.volatile()`。保存 profile patch 时，Loader 把新值提交到稳定引用并触发 `loader/volatile-update`，不再卸载/重挂插件；定时器、HTTP 路由和内存里的暂停/结束窗口状态全部保留。
+- **运行时即时同步**：Host 通过配置控制器读取 volatile 当前值，监听 `loader/volatile-update`，并立即重新计算闸门等待者与目标冻结/解冻状态（禁用时也会解冻）。保存仍返回校验后的生效配置；值未变化时仍跳过编辑器。
+- **Loader 校验**：schema 在加载/保存时校验字段类型并补齐默认值；语义校验（IANA 时区、窗口重叠、星期范围等）仍由配置控制器完成。
+- **诊断字段**：`save_money_status` 新增 `instanceId`（同一次 `apply` 实例内保持不变）和 `configVolatile`（配置是否由 Loader 以 volatile 引用传入）。
+
+### 修复
+
+- **从根上消除重载窗口 405**：配置热更新不再重挂插件，正常保存期间 `/save-money/*` 路由不会消失。1.5.2 的客户端重试仍保留，用作其他重载原因的兜底。
+
+## [1.5.2] — 2026-12-30
+
+### 修复
+
+- **profile 重载期间保存报 405**：一次保存完成后，`configEditor.edit` 会重挂插件行，`/save-money/*` 路由会短暂注销；DSH 静态资源兜底会对随后队列里的 POST 返回 405，旧实现因此把更新的乐观配置回滚。客户端现在先对重载窗口内的瞬态失败（404/405/408/425/502/503/504、网络错误、兜底 HTML/JSON 解析失败、Loader entry 替换错误）做退避重试（总计约 9.5 秒），重试耗尽后才报错并回滚。
+
+## [1.5.1] — 2026-12-29
+
+### 变更
+
+- **配置操作即时反馈**：启用、余额显示、模型层级开关和下拉选择都会先乐观更新界面。快速连续修改在 120 毫秒防抖窗口内合并，并通过后台串行队列提交，不再让每次点击等待 `configEditor.edit` 的两次 profile reconcile 和插件重挂。
+- **失败回滚与可见错误**：校验或保存被拒时，批次内的等待者拿到同一错误，界面回读 Host 快照回滚乐观状态，并在设置面板显示错误（10 种语言的 `saveFailed` 文案）。
+- **无变化跳过保存**：不会改变当前配置的 patch 直接返回，不再调用 `configEditor.edit`。
+
+### 新增
+
+- 新增乐观快照合并、patch 合并、请求串行化、失败处理和队列销毁的单元测试。
+
+## [1.5.0] — 2026-12-29
+
+### 变更
+
+- **配置改存到当前 profile 的 patch**（通过 DSH `configEditor` / `ctx.configEditor.edit`），不再使用工作区 `save-money.config.json` 与 `~/.dsh/save-money-config-path.json` 指针。`apply(ctx, config)` 直接读取 Loader 传来的行配置；各 profile 天然隔离，不再扫描 session / cwd / 进程目录。保存先校验、串行化写入，并在每次尝试时重新定位自己的行（bundle id `save-money`、name `dsh-save-money` 或 `.../plugin/index.js`），安全处理 Loader 重载/entry 替换竞态，避免并发覆盖与循环重载。
+- **不做旧 JSON/指针自动迁移**：旧文件不再被读取或写入，也不影响插件运行；请在设置页或通过 `save_money_configure` 重新应用一次设置。`save_money_status` 改为返回真实 profile patch 路径字段 `configPath` / `configDir`（不可用时为 `null`）与 `configEditorAvailable`，旧的 `workspaceRoot` 字段移除。
+- **可选 `configEditor` 降级**：不写进主 `inject`（通过 `ctx.inject(['configEditor']) + ctx.get` 可选获取/监听）。没有它时插件仍按行配置/默认值运行，但配置写入返回 `{ ok: false, error }`，绝不假装已保存。
+- **DSH 0.3/0.4.x 计时器兼容**：计时器同时支持 `std:timer`（0.4-alpha.2+）与 `timer`（<=0.3）双键（通过可选 inject，主 `inject` 保持为空）；`engines.dsh` 声明 `>=0.3.0-0 <0.5.0-0`（覆盖 0.4.1-alpha.1，拒绝 0.5.0-0）。
+
+### 修复
+
+- **兼容 DSH 0.4.1-alpha.1 文件 API**：`fs.writeText` / `fs.writeBytes` 的第三个参数改为必填的 `FsWriteOptions` 对象（`{ createMode }`）。全仓仅剩的 fs 写入（`~/.dsh/dsh-save-money-balance.json` 余额历史）使用 `0o600`，并保留原有 `sandboxPolicy` 语义（`workspace-write`，`workspaceRoot` 为 `~/.dsh`）；旧版 0.4/0.3 提供方仍会忽略该额外字段。
+- **配置文件写入不再静默失败**：旧的 fs 配置写入路径已移除；余额历史写入兼容新 API 并继续在日志中报告失败。
+
+### 新增
+
+- **回归测试**：覆盖 configEditor 读写 roundtrip、两个 profile/documentPath 隔离、行匹配形态、找不到/多行行、缺失/延迟 configEditor 降级、校验（`modelApply` 合并、旧键迁移、windows/activeDays）、串行保存与重载 entry 竞态，以及 `FsWriteOptions` 第三参数契约。
+
 ## [1.4.4] — 2026-08-23
 
 ### 新增

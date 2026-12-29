@@ -146,7 +146,7 @@ if (!dryRun) updateReadmeVersions()
 
 // 4. Build + tests.
 console.log('--- [4/7] build + tests ---')
-if (!skipTests) run('npm run prepare && node --test tests/core.test.js tests/balance.test.js tests/official.test.js tests/i18n.test.js', { cwd: root })
+if (!skipTests) run('npm run prepare && node --test tests/core.test.js tests/balance.test.js tests/state.test.js tests/official.test.js tests/i18n.test.js tests/config.test.js tests/client.test.js', { cwd: root })
 
 // 5. Commit + tag.
 console.log('--- [5/7] git commit + tag v' + version + ' ---')

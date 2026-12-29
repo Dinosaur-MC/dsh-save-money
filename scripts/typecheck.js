@@ -27,6 +27,7 @@ const options = {
   target: ts.ScriptTarget.ES2022,
   lib: ['lib.es2022.d.ts'],
   module: ts.ModuleKind.ESNext,
+  moduleResolution: ts.ModuleResolutionKind.Bundler,
   strict: true,
   noEmit: true,
   skipLibCheck: true,
@@ -36,7 +37,7 @@ const options = {
 const rootNames = []
 // Standalone ESM modules — type-check them as-is (pure logic inlined into the
 // plugin bodies at build time).
-for (const f of ['core', 'balance-history', 'balance-bars', 'balance-host', 'balance-client', 'config', 'state']) {
+for (const f of ['core', 'balance-history', 'balance-bars', 'balance-host', 'balance-client', 'config', 'schema', 'state']) {
   rootNames.push(join(root, 'src', f + '.ts'))
 }
 // Host sub-modules (factories wired by host.ts)

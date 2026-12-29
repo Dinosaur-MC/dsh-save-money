@@ -128,9 +128,11 @@ export function createBalanceTracker(ctx: any, S: any, deps: { getFs: () => any;
       const points = balanceHistory.points()
       const target = await fs.resolve(historyFile)
       // Write location: the history file's directory (~/.dsh) acts as the
-      // workspaceRoot so the sandbox permits the write.
+      // workspaceRoot so the sandbox permits the write. DSH 0.4.1+ requires
+      // the third argument to be FsWriteOptions ({ createMode }); older 0.4/0.3
+      // providers ignore the extra field as an unconditional write intent.
       const dir = historyFile.slice(0, Math.max(historyFile.lastIndexOf('\\'), historyFile.lastIndexOf('/')))
-      await fs.writeText(target, serializeBalanceHistory({ keyId: kid, points }), undefined, undefined,
+      await fs.writeText(target, serializeBalanceHistory({ keyId: kid, points }), { createMode: 0o600 }, undefined,
         { mode: 'workspace-write', workspaceRoot: dir })
       S.historyDirty = false
     } catch (e: any) {

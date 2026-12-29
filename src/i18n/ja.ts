@@ -21,6 +21,7 @@ presetUpgraded: '旧ウィンドウ {n} 件を余裕付きにアップグレー�
 presetAdded: 'DeepSeek プリセットウィンドウを {n} 件追加しました（未有効。ご自身で「有効」にチェックしてください）。',
 applyFailed: '適用に失敗しました:',
 savedMsg: '{n} 個のウィンドウを保存しました。',
+saveFailed: '保存に失敗しました: ',
 enable: '有効',
 timezone: 'タイムゾーン',
 language: '言語',

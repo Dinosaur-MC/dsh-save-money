@@ -46,7 +46,7 @@ export function registerHttpEndpoints(ws: any, deps: any): (() => void) | void {
           for await (const chunk of req) raw += chunk
           let patch: any = {}
           try { patch = JSON.parse(raw || '{}') } catch (e) { patch = {} }
-          sendJson(res, 200, deps.applyConfig(patch))
+          sendJson(res, 200, await deps.applyConfig(patch))
           return
         }
         if (req.method === 'POST' && path === '/save-money/end-window') {

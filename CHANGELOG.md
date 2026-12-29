@@ -4,6 +4,55 @@ All notable changes to **dsh-save-money**, described by what you get and how you
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] — 2026-12-30
+
+### Changed
+
+- **Configuration changes update in place — no plugin remount**: `plugin/index.js` now exports a schemastery `Config` schema (shipped as `plugin/schema.js` with `@deepseek-ai/schemastery` as a runtime dependency). Every runtime field — `enabled`, `timezone`, `warnMinutes`, `windows`, `reconcileOnStart`, `lang`, `showBalance`, `modelApply`, `activeDays` — is declared `.volatile()`. A profile-patch save now commits new values into stable references and emits `loader/volatile-update` instead of unmounting and remounting the plugin; timers, HTTP routes and in-memory pause/end-window state stay alive.
+- **Live runtime sync**: the Host reads volatile values through the config controller, listens for `loader/volatile-update`, and immediately re-evaluates gate waiters and goal freeze/unfreeze state (including unfreezing when disabled). Saves still return the validated effective config; unchanged values still skip the editor.
+- **Loader validation**: the schema validates field types when the plugin loads/saves and fills defaults; semantic validation (IANA timezone, window overlap, weekday ranges, ...) remains in the config controller.
+- **Diagnostics**: `save_money_status` adds `instanceId` (stable for one `apply` instance) and `configVolatile` (whether the Loader-supplied config uses volatile references).
+
+### Fixed
+
+- **Reload-gap 405 at the source**: eliminating the remount removes the `/save-money/*` route gap during normal config saves. The client retry added in 1.5.2 remains as a fallback for other reload causes.
+
+## [1.5.2] — 2026-12-30
+
+### Fixed
+
+- **Save 405 during a profile reload**: after a confirmed save, `configEditor.edit` remounts the plugin row and its `/save-money/*` route is briefly unregistered; the DSH static-resource fallback answers the next queued POST with 405, which previously rolled the newer optimistic config back. The client now retries transient reload-window failures (404/405/408/425/502/503/504, network failures, fallback HTML/JSON parse failures and loader entry-replacement errors) with backoff (about 9.5 s total) before reporting failure and rolling back.
+
+## [1.5.1] — 2026-12-29
+
+### Changed
+
+- **Instant configuration feedback**: switches, balance display, model-tier toggles and selectors update the UI optimistically. Rapid edits coalesce in a 120 ms debounce window and are sent through a serialized background queue, so the page no longer waits for `configEditor.edit`'s profile reconciles and plugin remount on every click.
+- **Failure rollback and visibility**: a rejected or failed save resolves the queued batch with the same error, re-reads the Host snapshot to roll back optimistic state, and displays the error in the settings panel (localized `saveFailed` string in all 10 locales).
+- **No-op saves skipped**: patches that would not change the current configuration return immediately without calling `configEditor.edit`.
+
+### Added
+
+- Unit tests for optimistic snapshot merging, patch coalescing, request serialization, failure handling and disposal.
+
+## [1.5.0] — 2026-12-29
+
+### Changed
+
+- **Configuration now lives in the active profile's patch** (via DSH `configEditor` / `ctx.configEditor.edit`) instead of a workspace `save-money.config.json` and a `~/.dsh/save-money-config-path.json` pointer. `apply(ctx, config)` reads the Loader row config directly; profiles are isolated by construction and no session/cwd/process directory scanning is performed. Saving validates first, serializes writes, re-resolves the own row (bundle id `save-money`, name `dsh-save-money`, or `.../plugin/index.js`) on every attempt, and handles Loader reload/entry replacement races without lost updates or reload loops.
+- **No automatic JSON/pointer migration**: the legacy files are no longer read or written and cannot affect the plugin; re-apply settings once in the UI or via `save_money_configure`. `save_money_status` now reports `configPath` / `configDir` (the real profile patch path, or `null`) and `configEditorAvailable`; the old `workspaceRoot` field is gone.
+- **Graceful optional `configEditor`**: it is NOT in the main `inject` list (it is acquired/listened to through `ctx.inject(['configEditor']) + ctx.get`). Without it the plugin still runs from the row config/defaults, while configure returns `{ ok: false, error }` instead of pretending to save.
+- **DSH 0.3/0.4.x timer compatibility**: the timer service supports both the `std:timer` (0.4-alpha.2+) and `timer` (<=0.3) keys via optional inject while keeping the main `inject` empty; `engines.dsh` declares `>=0.3.0-0 <0.5.0-0` (covers 0.4.1-alpha.1, rejects 0.5.0-0).
+
+### Fixed
+
+- **DSH 0.4.1-alpha.1 fs API compatibility**: `fs.writeText` / `fs.writeBytes` now receive the required `FsWriteOptions` object (`{ createMode }`) as the third argument. The only remaining fs write (balance history in `~/.dsh/dsh-save-money-balance.json`) uses `0o600` and keeps its `sandboxPolicy` (`workspace-write` with the `~/.dsh` root); older 0.4/0.3 providers ignore the extra option field as before.
+- **Configuration saves no longer fail silently** after the DSH fs API change (the old config write is gone; balance history saves keep working and report errors in logs).
+
+### Added
+
+- **Regression tests** for configEditor roundtrip, two-profile/documentPath isolation, row matching variants, missing/ambiguous rows, missing/late configEditor degradation, validation (`modelApply` merge, legacy keys, windows/activeDays), serialized saves and reload-entry races, and the `FsWriteOptions` third-argument contract.
+
 ## [1.4.4] — 2026-08-23
 
 ### Added

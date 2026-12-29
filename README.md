@@ -27,7 +27,7 @@ Each bar is a 10-minute window: the X axis shows whole-hour ticks, the Y axis ke
 - **UI reminders**: top floating banner (light yellow for upcoming pause / light red for paused, with the **End this save mode** button) + the single persistent session-header entry (next to the Session log, "Save · 🟢 Working" colored status text; click to expand settings), colors follow the state in real time;
 - **Timezone support**: IANA timezone dropdown, browser auto-detection with Beijing time (+8) fallback; UTC projection checked (Beijing 09:00 == UTC 01:00);
 - **One-click DeepSeek preset**: dedupe-append the peak windows (**08:58–12:02, 13:58–18:02**, with a 2-minute boundary margin — pause 2 min early, resume 2 min late); it does **not** auto-enable — your call; legacy no-margin windows are upgraded automatically on one-click;
-- **Persistent config**: all settings are saved automatically to the workspace file `save-money.config.json` (gitignored); configuration survives browser refresh and plugin disable/re-activate, and is loaded on startup with optional reconciliation of paused goals;
+- **Persistent profile config**: settings live in the active profile's DSH patch YAML (`cordis.patch.yml` or its home override) and are saved through DSH's `configEditor` service; each profile is isolated, settings survive browser refresh and plugin disable/re-activate, and startup optionally reconciles paused goals. No workspace JSON or pointer file is used;
 - **Account balance display (optional)**: tick "Show balance" in settings and your official DeepSeek account balance appears next to the status text in the header (automatic currency symbol, theme-adaptive color). Off by default. With several model sources configured (official DeepSeek + SiliconFlow, relays, …) the balance **follows the model actually in use**: it is shown while the latest real request runs on the official provider and hidden otherwise (the sampled spend history is kept, so switching back to DeepSeek re-shows the balance immediately);
 - **Spend statistics**: with the balance display enabled, the backend samples the balance every 5 minutes (288 points covering the last 24 hours). Hover the balance to see **how much was spent in the last 1 hour / 10 minutes / 24 hours** (balance increases from top-ups or refunds show as "+amount");
 - **Spend bar chart (last 8 hours, per 10 minutes)**: click the balance to open a chart of the last 48 ten-minute windows. **External-spend attribution** — a window where the balance dropped without any local model activity is marked with a warning color (hover: "no local activity in this window; change may come from elsewhere") instead of being reported as local consumption, so using the same API key from another machine never looks like a one-second spend explosion. **Balance top-ups (recharges / refunds) are never drawn as bars and never stretch the Y axis** — the axis stays spend-only; a hidden top-up window shows a "balance recovered (recharge / refund), not counted in spend analysis" note on hover;
@@ -100,13 +100,13 @@ npm install
 cd plugin
 npm pack                    # runs the build automatically; produces the plugin tarball
 
-ls                          # check the tarball name, e.g. dsh-save-money-1.4.4.tgz
+ls                          # check the tarball name, e.g. dsh-save-money-1.6.0.tgz
 
 cd ~/app/deepseek-harness   # change to your harness directory (clone it first if missing — see "0." below)
 
 pnpm dsh plugin --profile web remove dsh-save-money   # only if you installed it before; skip if you haven't
 
-pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.4.4.tgz   # use the name from `ls` above
+pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.6.0.tgz   # use the name from `ls` above
 
 pnpm dsh --profile web      # starts DeepSeek Harness — the plugin appears top-right in the session header
 ```
@@ -178,7 +178,7 @@ The bundle is a small `.tgz` that you build once and install anywhere. **You do 
 cd dsh-save-money
 npm install             # first clone only (typescript dev dependency)
 cd plugin
-npm pack                # runs the prepare build automatically; produces dsh-save-money-1.4.4.tgz
+npm pack                # runs the prepare build automatically; produces dsh-save-money-1.6.0.tgz
 ```
 
 `plugin/` is the standard bundle layout: `package.json` declares `dsh.bundle.patch` + `dsh.client`, `cordis.patch.yml` inserts the plugin row, `index.js` is the Host module and `client.js` the browser UI bundle.
@@ -186,16 +186,16 @@ npm pack                # runs the prepare build automatically; produces dsh-sav
 **Step 2 — copy the tgz to the target machine** (scp / USB stick / however you move files; run this on the build machine, **one directory above** the repository, adjusting the path to yours):
 
 ```sh
-scp dsh-save-money/plugin/dsh-save-money-1.4.4.tgz pi@<pi-ip>:~/
+scp dsh-save-money/plugin/dsh-save-money-1.6.0.tgz pi@<pi-ip>:~/
 ```
 
 **Step 3 — install into a profile** (on the target machine; first run initializes the profile with `@deepseek-ai/dsh-base`):
 
 ```sh
 # DSH run from source (inside the deepseek-harness directory):
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.4.4.tgz
+pnpm dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
 # npx-launched (Step 0, option A) or globally installed dsh: works from any directory
-npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.4.4.tgz
+npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
 ```
 
 > Both commands do the same thing: install the tgz into `~/.dsh/profiles/web/node_modules/`. Use whichever matches how you start DSH.
@@ -218,15 +218,15 @@ pnpm dsh --profile web                 # Ctrl+C to stop an already-running insta
 ```sh
 # on the build machine:
 cd dsh-save-money && git pull && cd plugin && npm pack    # fresh dsh-save-money-<new>.tgz
-scp dsh-save-money/plugin/dsh-save-money-1.4.4.tgz pi@<pi-ip>:~/
+scp dsh-save-money/plugin/dsh-save-money-1.6.0.tgz pi@<pi-ip>:~/
 
 # on the target:
 pnpm dsh plugin --profile web remove dsh-save-money
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.4.4.tgz
+pnpm dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
 pnpm dsh --profile web                # restart, then hard-refresh the browser
 ```
 
-Your settings survive upgrades (they live in `save-money.config.json`, untouched by remove/re-add).
+Your settings live in the active profile's patch (per profile); they survive removing/re-adding the plugin as long as the profile patch keeps its config row. The old `save-money.config.json` / `~/.dsh/save-money-config-path.json` files are no longer read or written.
 
 **Uninstalling:**
 
@@ -275,16 +275,15 @@ DSH hot-replaces the plugin within ~0.1s (look for `[hmr]` logs in the terminal)
 
 ### Config persistence (all forms)
 
-The plugin writes its settings to `save-money.config.json` (excluded by `.gitignore`, never committed): loaded automatically at startup, persisted immediately on every change. The config file location is resolved at runtime by walking a candidate list — **the first directory that actually contains a config file wins**:
+Settings are stored **in the active profile's DSH patch** — the row config in `~/.dsh/profiles/<profile>/cordis.patch.yml` (or the shared home patch `~/.dsh/cordis.patch.yml` when a home override owns the row). DSH's base bundle provides the optional `configEditor` service:
 
-1. the directory recorded by the pointer file `~/.dsh/save-money-config-path.json` (the last real location, so a restart resolves the same file even when no session matches);
-2. the current session's workspace directory;
-3. every session workspace whose path ends in `dsh-save-money` (the newest one wins when several exist);
-4. the DSH startup directory itself (`process.cwd()`, official install form);
-5. a `dsh-save-money` directory **sibling** to the DSH startup directory (the README quick-install layout: `~/app/deepseek-harness` next to `~/app/dsh-save-money`);
-6. final fallback: `sandboxPolicy.workspaceRoot` (the DSH install dir).
-
-On a fresh install (no config anywhere) the plugin prefers to write the config into the **repo directory** (the `dsh-save-money` dir matched by step 4/5) instead of polluting the DSH install dir, and records a pointer in `~/.dsh/` so every later restart loads the same file. Deleting the config file resets all settings.
+- **Read**: Loader validates this plugin's row config against the exported schemastery `Config` schema (filling defaults), then passes volatile references to `apply(ctx, config)`. The plugin reads their current values for each operation; semantic checks (IANA timezone, window overlap, weekday ranges, ...) stay in the config controller.
+- **Write**: the UI applies each change immediately and coalesces rapid edits (120 ms window, serialized background queue) before persisting with `ctx.configEditor.edit(entry, ...)`, which atomically updates the active profile's patch. Every runtime field is declared `.volatile()`, so the Loader commits new values into the running plugin's stable references and emits `loader/volatile-update` instead of remounting the plugin — timers, `/save-money/*` routes and in-memory pause/end-window state stay alive. The Host immediately re-evaluates the request gate and goal freeze/unfreeze state (including unfreezing when disabled). Short 404/405/network gaps from other reload causes are still retried with backoff before a save is considered failed. Unchanged values skip the save entirely; a failed validation/save rolls the UI back to the Host state and shows the error in the settings panel. A failed validation or an unavailable row/editor never claims success.
+- **Isolation**: profiles use their own patch and `documentPath`; there is no shared pointer file. Deleting the plugin's config entry from the profile patch resets its settings.
+- **No configEditor?** The plugin still loads and runs from the row config/defaults (`configEditorAvailable: false`, `configPath: null` in `save_money_status`), but configure requests return `{ ok: false, error }` instead of pretending to save.
+- **Legacy files**: `save-money.config.json` and `~/.dsh/save-money-config-path.json` are **no longer read or written** and cannot affect the running plugin. There is no automatic JSON→patch migration (to keep profiles isolated); re-apply your settings once in the settings page or via `save_money_configure`.
+- **Diagnostics**: `save_money_status` reports the real profile patch path in `configPath` and its directory in `configDir` (or `null` when `configEditor` is unavailable), plus `instanceId` (stable across volatile config updates) and `configVolatile` (whether the Loader-supplied config uses volatile references).
+- **Non-editable rows**: a row added by a home patch or a command-line overlay is not editable through `configEditor` (DSH limitation); configure returns the editor's error and leaves the patch unchanged.
 
 ### Troubleshooting
 
@@ -294,7 +293,7 @@ On a fresh install (no config anywhere) the plugin prefers to write the config i
 | Plugin fails to load with `ReferenceError: harness is not defined` | You are running a build older than **v1.2.2** — the official form was fixed in v1.2.2. Rebuild (`npm run prepare`), re-pack, reinstall, and restart. |
 | Installed but no status text / banner / settings page | Fully restart DSH (Ctrl+C, start again) and **hard-refresh** the browser (Ctrl+Shift+R) — the Client half is discovered at startup. If it still does not appear, you are running a build older than **v1.2.4** — upgrade. |
 | UI shows but the **Enable checkbox (and other settings) do nothing** | You are running a build older than **v1.2.5** — the plugin used to start before the Web server was ready, so UI requests could not reach it. Upgrade to ≥ v1.2.5 and restart. |
-| Where is my config file? | Resolved automatically from the 6-step candidate list above (session workspace / repo dir preferred; `~/.dsh/save-money-config-path.json` records the last location). Deleting it resets all settings. |
+| Where is my config file? | In the active profile's patch, shown by `save_money_status` as `configPath` / `configDir` (usually `~/.dsh/profiles/<profile>/cordis.patch.yml`; a home override may live in `~/.dsh/cordis.patch.yml`). Old `save-money.config.json` / pointer files are ignored. |
 
 ---
 
@@ -328,6 +327,6 @@ On a fresh install (no config anywhere) the plugin prefers to write the config i
 
 ## Docs & License
 
-- **Repository layout**: `src/` holds the TypeScript plugin sources (single source of truth, every file ≤ 400 lines): `core.ts` / `state.ts` / `config.ts` (pure logic: time helpers, state machine, config controller), `balance-history.ts` / `balance-bars.ts` / `balance-host.ts` / `balance-client.ts` (balance history, model classification + spend bars, balance transport, balance UI helpers), `host-goals.ts` / `gate.ts` / `balance-tracker.ts` / `host-http.ts` / `host-tools.ts` (host sub-modules wired by `host.ts`), `i18n/*` (10 locale dictionaries + aggregator), `ui/*` (client components wired by `client.ts`). `tests/` (unit tests, `npm test`), `scripts/build.js` (TS → JS plugin bodies), `scripts/typecheck.js` (type check), `scripts/make-plugin.js` (official bundle generator), `plugin/` (bundle: `package.json` + `cordis.patch.yml` + `index.js` + `client.js`), `cordis.patch.yml` (quick-try overlay), `package.json` / `tsconfig.json` (build & type config), `dist/` (build output, gitignored), `save-money.config.json` (runtime config, gitignored)
+- **Repository layout**: `src/` holds the TypeScript plugin sources (single source of truth, every file ≤ 400 lines): `core.ts` / `state.ts` / `config.ts` (pure logic: time helpers, state machine, config controller), `balance-history.ts` / `balance-bars.ts` / `balance-host.ts` / `balance-client.ts` (balance history, model classification + spend bars, balance transport, balance UI helpers), `host-goals.ts` / `gate.ts` / `balance-tracker.ts` / `host-http.ts` / `host-tools.ts` (host sub-modules wired by `host.ts`), `i18n/*` (10 locale dictionaries + aggregator), `ui/*` (client components wired by `client.ts`). `tests/` (unit tests, `npm test`), `scripts/build.js` (TS → JS plugin bodies), `scripts/typecheck.js` (type check), `scripts/make-plugin.js` (official bundle generator), `plugin/` (bundle: `package.json` + `cordis.patch.yml` + `index.js` + `client.js`), `cordis.patch.yml` (quick-try overlay), `package.json` / `tsconfig.json` (build & type config), `dist/` (build output, gitignored); settings live in the profile patch, not in a workspace JSON file
 - **i18n**: UI strings live in `src/i18n/*` — one dictionary per language (`zh.ts`, `zh-TW.ts`, `en.ts`, `de.ts`, `fr.ts`, `es.ts`, `it.ts`, `pt.ts`, `ja.ts`, `ko.ts`); the language is auto-detected from the browser locale, manually selectable (Auto + 10), and the choice persists in the config
 - **License**: MIT (see [`LICENSE`](./LICENSE))

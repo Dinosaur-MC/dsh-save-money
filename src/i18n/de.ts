@@ -21,6 +21,7 @@ presetUpgraded: '{n} alte Fenster wurden auf die Version mit Rand aktualisiert; 
 presetAdded: '{n} DeepSeek-Fenster hinzugefügt (nicht aktiviert – bitte „Aktiviert“ ankreuzen).',
 applyFailed: 'Ein-Klick fehlgeschlagen: ',
 savedMsg: '{n} Fenster gespeichert.',
+saveFailed: 'Speichern fehlgeschlagen: ',
 enable: 'Aktiviert',
 timezone: 'Zeitzone',
 language: 'Sprache',

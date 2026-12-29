@@ -10,8 +10,49 @@
  */
 
 export const name = 'dsh-save-money'
-export const inject = ['timer']
+export const inject = []
+export { Config } from './schema.js'
 
+/** Timer service key compatibility: <=0.3 uses timer, 0.4-alpha.2+ uses std:timer. */
+function readTimerService(target, key) {
+    try {
+        const svc = target && typeof target.get === 'function' ? target.get(key) : undefined;
+        if (svc)
+            return svc;
+    }
+    catch (e) { /* service lookup may be unavailable in a sandbox */ }
+    try {
+        if (key === 'std:timer' && target.std && target.std.timer)
+            return target.std.timer;
+        if (key === 'timer' && target.timer)
+            return target.timer;
+    }
+    catch (e) { /* direct service reads require inject on newer Cordis */ }
+    return undefined;
+}
+/** Run start() now if a timer service is ready, otherwise when either key appears. */
+function waitForTimerService(rootCtx, start) {
+    const direct = readTimerService(rootCtx, 'std:timer') || readTimerService(rootCtx, 'timer');
+    if (direct) {
+        start(rootCtx, direct);
+        return true;
+    }
+    if (!rootCtx || typeof rootCtx.inject !== 'function')
+        return false;
+    let started = false;
+    const ready = (sub, key) => {
+        if (started)
+            return;
+        const timer = readTimerService(sub, key);
+        if (!timer)
+            return;
+        started = true;
+        start(sub, timer);
+    };
+    rootCtx.inject(['std:timer'], (sub) => ready(sub, 'std:timer'));
+    rootCtx.inject(['timer'], (sub) => ready(sub, 'timer'));
+    return true;
+}
 /**
  * dsh-save-money — Pure scheduling/time logic (single source of truth).
  *
@@ -722,17 +763,18 @@ async function fetchBalance(ctx, sandbox) {
 /**
  * dsh-save-money — Config controller (single source of truth for settings).
  *
- * Owns the persisted settings: defaults, validation, load/persist to the
- * workspace file (save-money.config.json), the config-location resolver
- * (pointer file + candidate directories), and the applyConfig/snapshot pair.
- * Extracted from src/host.ts so the plugin body stays small and this module is
- * independently testable.
+ * Settings live in the active profile's patch YAML (the Loader row config).
+ * The Host plugin receives that row config through apply(ctx, config) and
+ * persists edits through DSH's optional configEditor service
+ * (ctx.configEditor.edit -> current profile's cordis.patch.yml, or the home
+ * patch when a home override owns the row). No workspace JSON file and no
+ * pointer file are read or written: profiles are isolated by construction.
  *
- * Inlined into the Host plugin body at build time (scripts/build.js) — same
- * mechanism as src/core.ts and src/balance-host.ts. It exports factories and
- * plain functions only; the apply() glue in host.ts calls createConfig().
+ * Extracted from src/host.ts so the validation/merge helpers are independently
+ * testable. Inlined into the Host plugin body at build time (scripts/build.js)
+ * — exports factories and plain functions only; host.ts calls createConfig().
  */
-/** Defaults: official flash/pro apply (paused); other tiers exempt;
+/** Defaults: official flash/pro/vision apply (paused); other tiers exempt;
  * Mon–Fri active. */
 const CONFIG_DEFAULTS = {
     enabled: false,
@@ -761,14 +803,12 @@ const LEGACY_APPLY_KEYS = {
 };
 /** All weekdays (ISO 1-7) for validation/UI. */
 const ALL_WEEKDAYS = [1, 2, 3, 4, 5, 6, 7];
-const CONFIG_FILE = 'save-money.config.json';
-const POINTER_FILE = 'save-money-config-path.json';
 // Pure time helpers inlined from src/core.ts at build time — the `import`
 // below keeps dist/config.js a runnable ESM module for the unit tests; the
 // inline pass strips the import line (scripts/build.js stripExports) so the
 // same-scope core helpers resolve at runtime inside the plugin body.
 
-/** DSH user dir (~/.dsh): exists on Windows / macOS / Linux. */
+/** DSH user dir (~/.dsh): exists on Windows / macOS / Linux (balance history lives here). */
 function dshHome() {
     try {
         const h = (typeof process !== 'undefined' && process && process.env)
@@ -780,360 +820,385 @@ function dshHome() {
         return '';
     }
 }
-/** Session working directory (any of the shapes DSH exposes). */
-function sessionCwdOf(s) {
-    const c = s && (s.meta && s.meta.cwd || s.header && s.header.cwd || s.cwd);
-    return typeof c === 'string' ? c : '';
+/** Fresh deep copy of the defaults (never share mutable arrays/objects). */
+function cloneDefaults() {
+    return {
+        ...CONFIG_DEFAULTS,
+        windows: [],
+        modelApply: { ...CONFIG_DEFAULTS.modelApply },
+        activeDays: [...CONFIG_DEFAULTS.activeDays],
+    };
 }
-/** Read the pointer file (best-effort; '' when absent/unreadable). */
-async function readPointer(deps) {
-    const home = dshHome();
-    const fs = deps.getFs();
-    if (!home || !fs)
-        return '';
-    try {
-        const target = await fs.resolve(POINTER_FILE, { cwd: home });
-        const text = await fs.readText(target);
-        const data = JSON.parse(text);
-        const p = data && typeof data.path === 'string' ? data.path : '';
-        return p.replace(/[\\/]+$/, '');
-    }
-    catch (e) {
-        return '';
-    }
+function isVolatileRef(value) {
+    return !!value && typeof value === 'object' && typeof value.get === 'function';
 }
-/** Record the last real config dir in ~/.dsh (best-effort; never throws). */
-async function writePointer(deps, dir) {
-    const home = dshHome();
-    const fs = deps.getFs();
-    if (!home || !fs || !dir)
-        return;
-    try {
-        const target = await fs.resolve(POINTER_FILE, { cwd: home });
-        await fs.writeText(target, JSON.stringify({ path: dir }, null, 2), undefined, undefined, { mode: 'workspace-write', workspaceRoot: home });
+/** True when the Loader handed us a schema-parsed config with volatile refs. */
+function hasVolatileConfig(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return false;
+    for (const key of Object.keys(raw)) {
+        if (isVolatileRef(raw[key]))
+            return true;
     }
-    catch (e) { /* best-effort */ }
+    return false;
 }
 /**
- * Candidate config directories, highest priority first. The pointer (the last
- * real location) is handled separately in resolveWorkspaceRoot.
+ * Read config values for one operation from either a plain config object
+ * (dynamic-plugin / tests) or the Loader's parsed volatile references. Never
+ * retain these values across operations when the input is volatile.
  */
-function candidateRoots(deps, defaultWorkspaceRoot) {
-    const out = [];
-    const push = (c) => {
-        c = String(c || '').replace(/[\\/]+$/, '');
-        if (c && !out.includes(c))
-            out.push(c);
-    };
-    // 1. the calling session (agents.currentInitiator): the session that
-    //    actually uses the plugin, so config follows the user's workspace.
-    try {
-        const agentsSvc = deps.getAgents();
-        const init = agentsSvc && typeof agentsSvc.currentInitiator === 'function'
-            ? agentsSvc.currentInitiator()
-            : undefined;
-        const sessionsSvc = deps.getSessions();
-        if (init && sessionsSvc && typeof sessionsSvc.get === 'function') {
-            push(sessionCwdOf(sessionsSvc.get(init.id) || init));
-        }
+function readConfigInput(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return raw;
+    const out = {};
+    for (const key of Object.keys(raw)) {
+        const value = raw[key];
+        out[key] = isVolatileRef(value) ? value.get() : value;
     }
-    catch (e) { /* skip */ }
-    // 2. every session whose cwd matches the repo basename (last wins, so the
-    //    newest checkout is preferred when several exist).
-    const sessionsSvc = deps.getSessions();
-    if (sessionsSvc && typeof sessionsSvc.list === 'function') {
-        try {
-            const matches = [];
-            for (const s of sessionsSvc.list()) {
-                const c = sessionCwdOf(s).replace(/[\\/]+$/, '');
-                if (/dsh-save-money$/i.test(c))
-                    matches.push(c);
-            }
-            for (const m of matches)
-                push(m);
-        }
-        catch (e) { /* skip */ }
-    }
-    // 3. process.cwd() itself (official module form only; the harness may be
-    //    started from the repo checkout).
-    try {
-        if (typeof process !== 'undefined' && process && typeof process.cwd === 'function') {
-            push(String(process.cwd()));
-        }
-    }
-    catch (e) { /* skip */ }
-    // 4. sibling of process.cwd() named dsh-save-money — the README
-    //    quick-install layout: ~/app/dsh-save-money next to
-    //    ~/app/deepseek-harness, harness started from the latter.
-    try {
-        if (typeof process !== 'undefined' && process && typeof process.cwd === 'function') {
-            const cwd = String(process.cwd()).replace(/[\\/]+$/, '');
-            const idx = Math.max(cwd.lastIndexOf('\\'), cwd.lastIndexOf('/'));
-            if (idx > 0)
-                push(cwd.slice(0, idx + 1) + 'dsh-save-money');
-        }
-    }
-    catch (e) { /* skip */ }
-    // 5. sandboxPolicy fallback (the harness install dir).
-    push(defaultWorkspaceRoot);
     return out;
+}
+/** Deep-copy one config so callers can never mutate the live object. */
+function cloneConfig(c) {
+    return {
+        enabled: c.enabled,
+        timezone: c.timezone,
+        warnMinutes: c.warnMinutes,
+        reconcileOnStart: c.reconcileOnStart,
+        lang: c.lang,
+        showBalance: c.showBalance,
+        modelApply: { ...c.modelApply },
+        activeDays: [...c.activeDays],
+        windows: c.windows.map((w) => ({ ...w, ...(w.days !== undefined ? { days: [...w.days] } : {}) })),
+    };
+}
+/**
+ * Tolerant read of a row config (preserves the old load semantics: each
+ * malformed field is ignored and keeps its default while valid fields are
+ * adopted). Used for the config handed to apply(ctx, config); strict writes go
+ * through applyConfigPatch.
+ */
+function coerceConfig(raw) {
+    raw = readConfigInput(raw);
+    const next = cloneDefaults();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return next;
+    if (typeof raw.enabled === 'boolean')
+        next.enabled = raw.enabled;
+    if (typeof raw.timezone === 'string' && isValidTz(raw.timezone))
+        next.timezone = raw.timezone;
+    if (typeof raw.warnMinutes === 'number' && Number.isFinite(raw.warnMinutes) && raw.warnMinutes >= 0)
+        next.warnMinutes = raw.warnMinutes;
+    if (typeof raw.reconcileOnStart === 'boolean')
+        next.reconcileOnStart = raw.reconcileOnStart;
+    if (typeof raw.showBalance === 'boolean')
+        next.showBalance = raw.showBalance;
+    if (LANGS.includes(raw.lang))
+        next.lang = raw.lang;
+    if (Array.isArray(raw.windows)) {
+        const v = validateWindows(raw.windows, next.timezone);
+        if (v.ok) {
+            next.windows = raw.windows.map((w) => {
+                const out = { ...w };
+                if (Array.isArray(w && w.days))
+                    out.days = [...w.days];
+                return out;
+            });
+        }
+    }
+    // modelApply: only adopt tiers the user actually saved (boolean per tier;
+    // broken/missing tiers keep the default). Legacy v1.4.1-1.4.3 keys
+    // (opencode-*) migrate to the new "other" group so choices survive.
+    if (raw.modelApply && typeof raw.modelApply === 'object') {
+        const ma = { ...next.modelApply };
+        for (const key of MODEL_APPLY_KEYS) {
+            if (typeof raw.modelApply[key] === 'boolean')
+                ma[key] = raw.modelApply[key];
+        }
+        for (const legacy of Object.keys(LEGACY_APPLY_KEYS)) {
+            const target = LEGACY_APPLY_KEYS[legacy];
+            if (typeof raw.modelApply[legacy] === 'boolean' && typeof raw.modelApply[target] !== 'boolean') {
+                ma[target] = raw.modelApply[legacy];
+            }
+        }
+        next.modelApply = ma;
+    }
+    // Global weekday switch: valid 1-7 ints; empty array is allowed (= never
+    // pause); invalid entries are dropped (old load semantics).
+    if (Array.isArray(raw.activeDays)) {
+        next.activeDays = raw.activeDays.filter((d) => Number.isInteger(d) && d >= 1 && d <= 7);
+    }
+    return next;
+}
+/**
+ * Strictly apply a partial config patch to a base config with full
+ * validation. Unknown patch keys are whitelisted away; modelApply merges per
+ * tier (and migrates legacy opencode-* keys, new key winning when both are
+ * present); windows/activeDays/timezone/warnMinutes are validated exactly as
+ * the old JSON persistence path did.
+ */
+function applyConfigPatch(base, patch) {
+    const p = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : {};
+    const next = cloneConfig(base);
+    for (const key of ['enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart', 'lang', 'showBalance', 'modelApply', 'activeDays']) {
+        if (p[key] !== undefined)
+            next[key] = p[key];
+    }
+    if (next.windows === undefined)
+        next.windows = [];
+    if (next.enabled !== undefined && typeof next.enabled !== 'boolean') {
+        return { ok: false, error: 'enabled must be a boolean' };
+    }
+    if (next.reconcileOnStart !== undefined && typeof next.reconcileOnStart !== 'boolean') {
+        return { ok: false, error: 'reconcileOnStart must be a boolean' };
+    }
+    if (next.activeDays !== undefined) {
+        if (!Array.isArray(next.activeDays) ||
+            !next.activeDays.every((d) => Number.isInteger(d) && d >= 1 && d <= 7)) {
+            return { ok: false, error: 'activeDays must be an array of 1-7 (may be empty = never pause)' };
+        }
+    }
+    const v = validateWindows(next.windows, next.timezone);
+    if (!v.ok)
+        return { ok: false, error: v.error };
+    if (next.timezone !== undefined && (typeof next.timezone !== 'string' || !isValidTz(next.timezone))) {
+        return { ok: false, error: 'invalid IANA timezone: ' + next.timezone };
+    }
+    if (next.warnMinutes !== undefined && (!Number.isFinite(next.warnMinutes) || next.warnMinutes < 0)) {
+        return { ok: false, error: 'warnMinutes must be >= 0' };
+    }
+    if (next.showBalance !== undefined && typeof next.showBalance !== 'boolean') {
+        return { ok: false, error: 'showBalance must be a boolean' };
+    }
+    if (next.modelApply !== undefined) {
+        if (!next.modelApply || typeof next.modelApply !== 'object') {
+            return { ok: false, error: 'modelApply must be an object' };
+        }
+        for (const key of MODEL_APPLY_KEYS) {
+            if (next.modelApply[key] !== undefined && typeof next.modelApply[key] !== 'boolean') {
+                return { ok: false, error: 'modelApply.' + key + ' must be a boolean' };
+            }
+        }
+    }
+    if (next.lang !== undefined && !LANGS.includes(next.lang)) {
+        return { ok: false, error: 'lang must be one of auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko' };
+    }
+    // modelApply per-tier merge: a patch only overrides the tiers it names, so
+    // { modelApply: { 'other-pro': true } } keeps the official tiers.
+    if (p.modelApply && typeof p.modelApply === 'object') {
+        const merged = { ...base.modelApply };
+        for (const key of MODEL_APPLY_KEYS) {
+            if (typeof p.modelApply[key] === 'boolean')
+                merged[key] = p.modelApply[key];
+        }
+        for (const legacy of Object.keys(LEGACY_APPLY_KEYS)) {
+            const target = LEGACY_APPLY_KEYS[legacy];
+            if (typeof p.modelApply[legacy] === 'boolean' && typeof p.modelApply[target] !== 'boolean') {
+                merged[target] = p.modelApply[legacy];
+            }
+        }
+        next.modelApply = merged;
+    }
+    return { ok: true, config: cloneConfig(next) };
+}
+/** Normalized slash path for row-name matching (Windows/Linux/URL-ish forms). */
+function normalizeRowName(name) {
+    return typeof name === 'string' ? name.replace(/\\/g, '/') : '';
+}
+/**
+ * Recognize this plugin's Loader row across install forms:
+ *   - bundle patch id "save-money" (options.id)
+ *   - link / --patch name "dsh-save-money"
+ *   - absolute or relative path ".../dsh-save-money/plugin/index.js"
+ *   - the exact Loader entry handed to this plugin instance (ctx.fiber.entry)
+ *     when its name is a plugin/index.js path under an arbitrary directory.
+ */
+function isSaveMoneyRow(entry, hint) {
+    const options = entry && entry.options;
+    if (!options)
+        return false;
+    if (options.id === 'save-money')
+        return true;
+    const name = normalizeRowName(options.name);
+    if (name === 'dsh-save-money' || name === 'save-money')
+        return true;
+    if (/(^|\/)dsh-save-money(\/|$)/i.test(name))
+        return true;
+    if (entry === hint && /(^|\/)plugin\/index\.js$/i.test(name))
+        return true;
+    return false;
+}
+/**
+ * Locate the single addressable config row for this plugin. Missing or
+ * ambiguous rows are reported as errors so a write never guesses a profile
+ * row and never touches another plugin's configuration.
+ */
+function findSaveMoneyEntry(entries, hint) {
+    const list = Array.isArray(entries) ? entries : [];
+    const matches = list.filter((entry) => isSaveMoneyRow(entry, hint));
+    if (matches.length === 1)
+        return { ok: true, entry: matches[0] };
+    if (matches.length === 0) {
+        return { ok: false, error: 'save-money configuration row was not found in this profile (cannot save)' };
+    }
+    return { ok: false, error: 'save-money configuration row is ambiguous: ' + matches.length + ' matching rows in this profile (cannot save)' };
+}
+/** Directory part of a path without importing node:path (sandbox-safe). */
+function dirOfPath(p) {
+    const s = String(p || '').replace(/[\\/]+$/, '');
+    const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return i > 0 ? s.slice(0, i) : '';
+}
+/** True for errors caused by the row being replaced while a save was in flight. */
+function isRetryableEntryError(message) {
+    return /no longer available|changed during reload|changed during the edit/i.test(String(message || ''));
 }
 /**
  * Create the config controller bound to one plugin instance.
  *
- * `deps` supplies the deferred service getters and an optional gate-open
- * callback. The returned controller owns the mutable config state and exposes
- * the persistence + validation surface the rest of the plugin calls.
+ * `initialRaw` is the row config Cordis/Loader handed to apply(ctx, config).
+ * The returned controller owns the mutable live config and the validated save
+ * path through configEditor.edit. Saves are serialized per instance and
+ * re-resolved through editor.entries() on every attempt so a Loader reload
+ * that replaces the entry object cannot wedge or target a stale row.
  */
-function createConfig(deps) {
-    // Mutable config state. `cfgRef` is a stable object whose `.cfg` field is
-    // replaced on load/apply — callers that hold `cfgRef` always see the latest.
-    const cfgRef = { cfg: { ...CONFIG_DEFAULTS, windows: [] } };
-    let configLoaded = false;
-    let configPath = '';
-    let resolvedConfigDir = '';
-    const defaultWorkspaceRoot = (() => {
-        const sandboxPolicy = deps.getSandboxPolicy();
-        return (sandboxPolicy && typeof sandboxPolicy.workspaceRoot === 'string' && sandboxPolicy.workspaceRoot.length > 0)
-            ? sandboxPolicy.workspaceRoot
-            : '';
-    })();
-    /** The first directory that actually contains a config file wins; see
-     * candidateRoots for the priority list. */
-    const resolveWorkspaceRoot = async () => {
-        const fs = deps.getFs();
-        if (!fs)
-            return defaultWorkspaceRoot;
-        const ptr = await readPointer(deps);
-        if (ptr) {
-            try {
-                await fs.readText(await fs.resolve(CONFIG_FILE, { cwd: ptr }));
-                resolvedConfigDir = ptr;
-                return ptr;
-            }
-            catch (e) { /* pointer stale — fall through to candidates */ }
-        }
-        const roots = candidateRoots(deps, defaultWorkspaceRoot);
-        for (const dir of roots) {
-            if (!dir)
-                continue;
-            try {
-                await fs.readText(await fs.resolve(CONFIG_FILE, { cwd: dir }));
-                resolvedConfigDir = dir;
-                return dir;
-            }
-            catch (e) { /* no config here — try next */ }
-        }
-        // No config exists anywhere yet: prefer a repo-named candidate (the
-        // sibling-directory layout from the README, or a session cwd), so a fresh
-        // install writes next to the checkout instead of polluting the harness
-        // install dir; fall back to the first candidate.
-        let target = '';
-        for (const dir of roots) {
-            if (dir && /dsh-save-money$/i.test(dir)) {
-                target = dir;
-                break;
-            }
-        }
-        resolvedConfigDir = target || roots[0] || defaultWorkspaceRoot;
-        return resolvedConfigDir;
-    };
-    const persistConfig = async () => {
-        const fs = deps.getFs();
-        if (!fs) {
-            console.error('[save-money] persist skipped: fs service unavailable');
-            return;
-        }
+function createConfig(initialRaw, deps) {
+    const liveRaw = initialRaw;
+    const cfgRef = { cfg: coerceConfig(liveRaw) };
+    let configLoaded = !!(liveRaw && typeof liveRaw === 'object' && !Array.isArray(liveRaw) && Object.keys(liveRaw).length > 0);
+    let queue = Promise.resolve();
+    const getEditor = () => {
         try {
-            const workspaceRoot = await resolveWorkspaceRoot();
-            if (!workspaceRoot)
-                return;
-            const target = await fs.resolve(CONFIG_FILE, { cwd: workspaceRoot });
-            configPath = fs.processPath ? String(fs.processPath(target)) : String(target && (target.path || target.filePath || ''));
-            await fs.writeText(target, JSON.stringify(snapshot(), null, 2), undefined, undefined, { mode: 'workspace-write', workspaceRoot });
-            await writePointer(deps, workspaceRoot);
-            console.log('[save-money] config persisted to ' + workspaceRoot + '\\' + CONFIG_FILE);
+            const ed = deps.getConfigEditor && deps.getConfigEditor();
+            return ed || undefined;
         }
         catch (e) {
-            console.error('[save-money] persist failed: ' + String((e && e.message) || e));
+            return undefined;
         }
     };
-    const loadConfig = async () => {
-        const fs = deps.getFs();
-        if (!fs) {
-            console.error('[save-money] load skipped: fs service unavailable');
-            return;
-        }
-        try {
-            const workspaceRoot = await resolveWorkspaceRoot();
-            if (!workspaceRoot)
-                return;
-            const target = await fs.resolve(CONFIG_FILE, { cwd: workspaceRoot });
-            configPath = fs.processPath ? String(fs.processPath(target)) : String(target && (target.path || target.filePath || ''));
-            const text = await fs.readText(target);
-            const data = JSON.parse(text);
-            configLoaded = true;
-            const next = { ...cfgRef.cfg };
-            if (typeof data.enabled === 'boolean')
-                next.enabled = data.enabled;
-            if (typeof data.timezone === 'string' && isValidTz(data.timezone))
-                next.timezone = data.timezone;
-            if (typeof data.warnMinutes === 'number' && data.warnMinutes >= 0)
-                next.warnMinutes = data.warnMinutes;
-            if (typeof data.reconcileOnStart === 'boolean')
-                next.reconcileOnStart = data.reconcileOnStart;
-            if (typeof data.showBalance === 'boolean')
-                next.showBalance = data.showBalance;
-            if (data.lang === 'auto' || data.lang === 'zh' || data.lang === 'zh-TW' || data.lang === 'en' ||
-                data.lang === 'de' || data.lang === 'fr' || data.lang === 'es' || data.lang === 'it' ||
-                data.lang === 'pt' || data.lang === 'ja' || data.lang === 'ko')
-                next.lang = data.lang;
-            if (Array.isArray(data.windows)) {
-                const v = validateWindows(data.windows, next.timezone);
-                if (v.ok)
-                    next.windows = data.windows.map((w) => ({ ...w }));
-            }
-            // modelApply: only adopt tiers the user actually saved (boolean per tier;
-            // broken/missing tiers keep the current value). No field → keep default.
-            // Legacy v1.4.1-1.4.3 keys (opencode-*) are migrated to the new "other"
-            // group so existing user choices survive the upgrade.
-            if (data.modelApply && typeof data.modelApply === 'object') {
-                const ma = { ...next.modelApply };
-                for (const key of MODEL_APPLY_KEYS) {
-                    if (typeof data.modelApply[key] === 'boolean')
-                        ma[key] = data.modelApply[key];
-                }
-                for (const legacy of Object.keys(LEGACY_APPLY_KEYS)) {
-                    const target = LEGACY_APPLY_KEYS[legacy];
-                    // Migrate only when the config did NOT already set the new key
-                    // (new key wins when both are present).
-                    if (typeof data.modelApply[legacy] === 'boolean' && typeof data.modelApply[target] !== 'boolean') {
-                        ma[target] = data.modelApply[legacy];
-                    }
-                }
-                next.modelApply = ma;
-            }
-            // Global weekday switch: valid 1-7 ints; empty array is allowed (= never
-            // pause); invalid → keep default.
-            if (Array.isArray(data.activeDays)) {
-                next.activeDays = data.activeDays.filter((d) => Number.isInteger(d) && d >= 1 && d <= 7);
-            }
-            // In-place update keeps the `cfgRef.cfg` reference stable, so callers
-            // that captured it (e.g. the host's `const cfg = cfgRef.cfg`) always see
-            // the latest config without re-reading.
-            Object.assign(cfgRef.cfg, next);
-            console.log('[save-money] config loaded from ' + workspaceRoot + '\\' + CONFIG_FILE);
-        }
-        catch (e) {
-            console.log('[save-money] no config file (fresh start): ' + String((e && e.message) || e));
-        }
+    const editorInfo = () => {
+        const editor = getEditor();
+        const path = editor && typeof editor.documentPath === 'string' ? editor.documentPath : '';
+        return { editor, path, dir: path ? dirOfPath(path) : '' };
     };
+    const enqueue = (task) => {
+        const run = queue.then(task, task);
+        queue = run.then(() => undefined, () => undefined);
+        return run;
+    };
+    const snapshotOf = (c) => cloneConfig(c);
+    const snapshot = () => snapshotOf(cfgRef.cfg);
     /**
-     * Apply a partial patch with full validation. On success persists and (when
-     * the gate opens) wakes waiters via deps.onConfigOpened.
+     * Re-read the Loader's volatile references after a volatile-only patch
+     * update. Returns true when the effective config changed. Plain configs
+     * (dynamic-plugin form / tests without a volatile schema) return false.
      */
-    function applyConfig(patch) {
-        // Whitelist: only known config keys are accepted, so a malformed/unknown
-        // patch (e.g. `evil: 42`, `enabled: "yes"`) can never pollute the live
-        // config object. Boolean fields are type-checked below.
-        const p = (patch && typeof patch === 'object') ? patch : {};
-        const next = { ...cfgRef.cfg };
-        for (const key of ['enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart', 'lang', 'showBalance', 'modelApply', 'activeDays']) {
-            if (p[key] !== undefined)
-                next[key] = p[key];
-        }
-        if (next.windows === undefined)
-            next.windows = [];
-        if (next.enabled !== undefined && typeof next.enabled !== 'boolean') {
-            return { ok: false, error: 'enabled must be a boolean' };
-        }
-        if (next.reconcileOnStart !== undefined && typeof next.reconcileOnStart !== 'boolean') {
-            return { ok: false, error: 'reconcileOnStart must be a boolean' };
-        }
-        if (next.activeDays !== undefined) {
-            if (!Array.isArray(next.activeDays) ||
-                !next.activeDays.every((d) => Number.isInteger(d) && d >= 1 && d <= 7)) {
-                return { ok: false, error: 'activeDays must be an array of 1-7 (may be empty = never pause)' };
-            }
-        }
-        const v = validateWindows(next.windows, next.timezone);
-        if (!v.ok)
-            return { ok: false, error: v.error };
-        if (next.timezone !== undefined && !isValidTz(next.timezone)) {
-            return { ok: false, error: 'invalid IANA timezone: ' + next.timezone };
-        }
-        if (next.warnMinutes !== undefined && (!Number.isFinite(next.warnMinutes) || next.warnMinutes < 0)) {
-            return { ok: false, error: 'warnMinutes must be >= 0' };
-        }
-        if (next.showBalance !== undefined && typeof next.showBalance !== 'boolean') {
-            return { ok: false, error: 'showBalance must be a boolean' };
-        }
-        if (next.modelApply !== undefined) {
-            if (!next.modelApply || typeof next.modelApply !== 'object') {
-                return { ok: false, error: 'modelApply must be an object' };
-            }
-            for (const key of MODEL_APPLY_KEYS) {
-                if (next.modelApply[key] !== undefined && typeof next.modelApply[key] !== 'boolean') {
-                    return { ok: false, error: 'modelApply.' + key + ' must be a boolean' };
-                }
-            }
-        }
-        if (next.lang !== undefined && !LANGS.includes(next.lang)) {
-            return { ok: false, error: 'lang must be one of auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko' };
-        }
-        // modelApply per-tier merge: a patch only overrides the tiers it names,
-        // so { modelApply: { 'other-pro': true } } keeps the official tiers.
-        // Legacy v1.4.1-1.4.3 keys (opencode-*) in a patch are migrated too.
-        if (patch && patch.modelApply && typeof patch.modelApply === 'object') {
-            const merged = { ...cfgRef.cfg.modelApply };
-            for (const key of MODEL_APPLY_KEYS) {
-                if (typeof patch.modelApply[key] === 'boolean')
-                    merged[key] = patch.modelApply[key];
-            }
-            for (const legacy of Object.keys(LEGACY_APPLY_KEYS)) {
-                const target = LEGACY_APPLY_KEYS[legacy];
-                // Migrate only when the patch did NOT explicitly set the new key
-                // (new key wins when both are present).
-                if (typeof patch.modelApply[legacy] === 'boolean' && typeof patch.modelApply[target] !== 'boolean') {
-                    merged[target] = patch.modelApply[legacy];
-                }
-            }
-            next.modelApply = merged;
-        }
-        // In-place update keeps the `cfgRef.cfg` reference stable (see loadConfig).
+    function syncFromLive() {
+        if (!hasVolatileConfig(liveRaw))
+            return false;
+        const next = coerceConfig(liveRaw);
+        if (JSON.stringify(next) === JSON.stringify(cfgRef.cfg))
+            return false;
         Object.assign(cfgRef.cfg, next);
-        // Delegate the wake decision to the host: the gate is open only when the
-        // new config actually releases suspended requests (disable / window
-        // change), so the host wakes waiters only then.
-        if (deps.onConfigOpened)
-            deps.onConfigOpened();
-        void persistConfig();
-        return { ok: true, config: snapshot() };
+        return true;
     }
-    function snapshot() {
-        return {
-            enabled: cfgRef.cfg.enabled,
-            timezone: cfgRef.cfg.timezone,
-            warnMinutes: cfgRef.cfg.warnMinutes,
-            reconcileOnStart: cfgRef.cfg.reconcileOnStart,
-            lang: cfgRef.cfg.lang,
-            showBalance: cfgRef.cfg.showBalance,
-            modelApply: { ...cfgRef.cfg.modelApply },
-            activeDays: [...cfgRef.cfg.activeDays],
-            windows: cfgRef.cfg.windows.map((w) => ({ ...w })),
-        };
+    async function saveWithEditor(patch) {
+        let lastError = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const editor = getEditor();
+            if (!editor || typeof editor.edit !== 'function' || typeof editor.entries !== 'function') {
+                return {
+                    ok: false,
+                    error: 'configEditor service is unavailable; configuration cannot be saved in this profile',
+                };
+            }
+            let entries;
+            try {
+                entries = editor.entries();
+            }
+            catch (e) {
+                return { ok: false, error: 'cannot read profile configuration rows: ' + String((e && e.message) || e) };
+            }
+            const located = findSaveMoneyEntry(entries, deps.getEntry ? deps.getEntry() : undefined);
+            if (!located.ok) {
+                console.error('[save-money] ' + located.error);
+                return { ok: false, error: located.error };
+            }
+            const entry = located.entry;
+            let saved = null;
+            let validationError = '';
+            try {
+                await editor.edit(entry, (current, inherited) => {
+                    // current = the row's live composed config; fall back to the
+                    // inherited layer when the row override is empty.
+                    const baseRaw = (current && typeof current === 'object' && !Array.isArray(current) && Object.keys(current).length > 0)
+                        ? current
+                        : inherited;
+                    const result = applyConfigPatch(coerceConfig(baseRaw), patch);
+                    if (!result.ok || !result.config) {
+                        validationError = result.error || 'invalid configuration';
+                        const err = new Error(validationError);
+                        err.code = 'CONFIG_INVALID';
+                        throw err;
+                    }
+                    saved = result.config;
+                    return snapshotOf(saved);
+                });
+            }
+            catch (e) {
+                const msg = String((e && e.message) || e);
+                if (validationError)
+                    return { ok: false, error: validationError };
+                if ((e && e.code) === 'CONFIG_INVALID')
+                    return { ok: false, error: msg };
+                lastError = e;
+                if (attempt === 0 && isRetryableEntryError(msg))
+                    continue;
+                console.error('[save-money] config save failed: ' + msg);
+                return { ok: false, error: 'configuration save failed: ' + msg };
+            }
+            if (!saved)
+                return { ok: false, error: 'configuration save did not produce a config' };
+            // With a volatile schema the Loader committed the new values into the
+            // running references during reconcile; read those back. Plain configs
+            // (dynamic-plugin form / mocks) use the validated save result.
+            Object.assign(cfgRef.cfg, hasVolatileConfig(liveRaw) ? coerceConfig(liveRaw) : snapshotOf(saved));
+            configLoaded = true;
+            if (deps.onConfigOpened) {
+                try {
+                    deps.onConfigOpened();
+                }
+                catch (e) { /* gate wake must never fail a save */ }
+            }
+            console.log('[save-money] config saved to ' + (typeof editor.documentPath === 'string' && editor.documentPath ? editor.documentPath : 'profile patch'));
+            return { ok: true, config: snapshotOf(saved) };
+        }
+        return { ok: false, error: 'configuration save failed: ' + String((lastError && lastError.message) || lastError) };
+    }
+    /** Validate + persist a partial config patch. Serialized; never writes JSON. */
+    async function applyPatchToConfig(patch) {
+        const p = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : {};
+        // Fast rejection before touching the editor; validated again under the
+        // editor's lock against the live row config.
+        const pre = applyConfigPatch(cfgRef.cfg, p);
+        if (!pre.ok)
+            return { ok: false, error: pre.error };
+        // No-op edits (e.g. clicking a switch that is already in that state) must
+        // not pay for the costly configEditor reconcile/reload.
+        if (pre.config && JSON.stringify(pre.config) === JSON.stringify(snapshot())) {
+            return { ok: true, config: snapshot(), unchanged: true };
+        }
+        return enqueue(() => saveWithEditor(p));
     }
     return {
         get cfg() { return cfgRef.cfg; },
         get configLoaded() { return configLoaded; },
-        get configPath() { return configPath; },
-        get resolvedConfigDir() { return resolvedConfigDir; },
-        get defaultWorkspaceRoot() { return defaultWorkspaceRoot; },
-        load: loadConfig,
-        persist: persistConfig,
-        apply: applyConfig,
+        get configPath() { return editorInfo().path; },
+        get configDir() { return editorInfo().dir; },
+        get configEditorAvailable() { return !!editorInfo().editor; },
+        get hasLiveConfig() { return hasVolatileConfig(liveRaw); },
+        syncFromLive,
+        apply: applyPatchToConfig,
         snapshot,
-        resolveWorkspaceRoot,
     };
 }
 /**
@@ -1638,9 +1703,11 @@ function createBalanceTracker(ctx, S, deps) {
             const points = balanceHistory.points();
             const target = await fs.resolve(historyFile);
             // Write location: the history file's directory (~/.dsh) acts as the
-            // workspaceRoot so the sandbox permits the write.
+            // workspaceRoot so the sandbox permits the write. DSH 0.4.1+ requires
+            // the third argument to be FsWriteOptions ({ createMode }); older 0.4/0.3
+            // providers ignore the extra field as an unconditional write intent.
             const dir = historyFile.slice(0, Math.max(historyFile.lastIndexOf('\\'), historyFile.lastIndexOf('/')));
-            await fs.writeText(target, serializeBalanceHistory({ keyId: kid, points }), undefined, undefined, { mode: 'workspace-write', workspaceRoot: dir });
+            await fs.writeText(target, serializeBalanceHistory({ keyId: kid, points }), { createMode: 0o600 }, undefined, { mode: 'workspace-write', workspaceRoot: dir });
             S.historyDirty = false;
         }
         catch (e) {
@@ -1765,7 +1832,7 @@ function registerHttpEndpoints(ws, deps) {
                     catch (e) {
                         patch = {};
                     }
-                    sendJson(res, 200, deps.applyConfig(patch));
+                    sendJson(res, 200, await deps.applyConfig(patch));
                     return;
                 }
                 if (req.method === 'POST' && path === '/save-money/end-window') {
@@ -1813,7 +1880,7 @@ function createToolRegistrar(deps) {
         },
         {
             name: 'save_money_configure',
-            description: 'Set the save-money plugin configuration. Partial patch: enabled (bool), timezone (IANA name), warnMinutes (number), reconcileOnStart (bool), lang (auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko), showBalance (bool, shows the DeepSeek account balance in the header; off by default), activeDays (array of ISO weekday ints 1-7, may be empty = never pause; default [1,2,3,4,5] Mon-Fri), modelApply (object of booleans: official-flash / official-pro / official-vision / other-flash / other-pro / other-vision — official = the DeepSeek official API, other = every non-official provider (opencode, relays, ...); checked = pause this model tier inside windows, unchecked = exempt), windows (array of {pauseAt, resumeAt, days?, timezone?}, HH:mm wall-clock in the window timezone). Validates, stores in memory, and persists to the workspace config file. Returns the applied config.',
+            description: 'Set the save-money plugin configuration. Partial patch: enabled (bool), timezone (IANA name), warnMinutes (number), reconcileOnStart (bool), lang (auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko), showBalance (bool, shows the DeepSeek account balance in the header; off by default), activeDays (array of ISO weekday ints 1-7, may be empty = never pause; default [1,2,3,4,5] Mon-Fri), modelApply (object of booleans: official-flash / official-pro / official-vision / other-flash / other-pro / other-vision — official = the DeepSeek official API, other = every non-official provider (opencode, relays, ...); checked = pause this model tier inside windows, unchecked = exempt), windows (array of {pauseAt, resumeAt, days?, timezone?}, HH:mm wall-clock in the window timezone). Validates and persists to the active profile patch through DSH configEditor (returns ok:false when the editor/row is unavailable). Returns the applied config.',
             parameters: {
                 type: 'object',
                 properties: {
@@ -1886,359 +1953,468 @@ function createToolRegistrar(deps) {
     }
 }
 
-export function apply(ctx) {
-        // ---- Config (moved to src/config.ts) ----
-        // The config controller owns defaults, validation, load/persist and the
-        // workspace resolver; `cfg` below is its live config object.
-        const getFs = () => ctx.get('fs');
-        const getSessions = () => ctx.get('sessions');
-        const getAgents = () => ctx.get('agents');
-        const getSandboxPolicy = () => ctx.get('sandboxPolicy');
-        const cfgRef = createConfig({
-            getFs, getSessions, getAgents, getSandboxPolicy,
-            // Wake suspended requests whenever a config change opens the gate
-            // (disable / window change / re-enable). Late-bound: the gate is
-            // created below; the callback runs at apply time, after this apply().
-            onConfigOpened: () => {
-                if (gate && !gate.gateClosedAt(new Date()))
-                    gate.wakeGateWaiters();
-            },
-        });
-        const cfg = cfgRef.cfg;
-        const applyConfig = (patch) => {
-            const r = cfgRef.apply(patch);
-            // Re-activation resets the one-shot "end this save mode" state: when
-            // `enabled` goes false -> true, the user gets a deterministic way to
-            // re-arm saving money (e.g. after skipping a window during a test).
-            if (r && r.ok && patch && patch.enabled === true) {
-                if (S.endWindowUntil > 0 || S.endWindowKey !== null) {
-                    S.endWindowUntil = 0;
-                    S.endWindowKey = null;
-                    console.log('[save-money] re-enabled: end-this-save-mode state reset');
-                }
+export function apply(rootCtx, config) {
+        // Volatile config changes are instance-local Loader events. Register the
+        // listener as soon as apply runs (even if the timer service arrives late),
+        // and forward to the running instance's config controller + state machine.
+        let onVolatileUpdate;
+        const listener = (paths) => {
+            if (!onVolatileUpdate)
+                return;
+            try {
+                onVolatileUpdate(paths);
             }
-            return r;
+            catch (e) {
+                console.error('[save-money] volatile update handler failed: ' + String((e && e.message) || e));
+            }
         };
-        const snapshot = () => cfgRef.snapshot();
-        const loadConfig = () => cfgRef.load();
-        const unwrap = (args) => (args && typeof args === 'object' && args.arguments && typeof args.arguments === 'object' ? args.arguments : args);
-        // "End this save mode" state — one-shot, in-memory only (never persisted):
-        // applies to the exact window it was invoked for (matched by key), expires
-        // at that window's resumeAt, and leaves the persistent `enabled` flag
-        // untouched. The next window (today or later) is unaffected.
-        // Shared plugin state (cross-module): consumed by the goal manager, the
-        // request gate and the balance tracker.
-        const S = {
-            endWindowUntil: 0,
-            endWindowKey: null,
-            lastStateKey: 'NORMAL',
-            pauseRecord: null,
-            balanceDirty: false,
-            lastRequestProvider: null,
-            lastActivityAt: 0,
-            historyDirty: false,
-        };
-        // ---------- Goals: freeze/resume/reconcile (src/host-goals.ts) ----------
-        const goals = createGoalManager(ctx, S, () => cfg);
-        // ---------- State computation ----------
-        // Pure decision logic lives in src/state.ts (computeRawState); here we
-        // wrap it to feed the live config + end-this-save-mode state.
-        function computeRawStateLocal(now) {
-            return computeRawState(now, {
-                enabled: cfg.enabled,
-                timezone: cfg.timezone,
-                warnMinutes: cfg.warnMinutes,
-                windows: cfg.windows,
-                activeDays: cfg.activeDays,
-                endWindowUntil: S.endWindowUntil,
-                endWindowKey: S.endWindowKey,
-            });
-        }
-        function onTick(now) {
-            const raw = computeRawStateLocal(now);
-            let st = raw;
-            if (raw.name === 'PAUSED') {
-                if (!S.pauseRecord) {
-                    const col = goals.collectTasks();
-                    if (!col.ok || col.tasks.length === 0)
-                        st = { name: 'NORMAL', reason: 'no-task' };
+        try {
+            if (typeof rootCtx.on === 'function') {
+                if (typeof rootCtx.effect === 'function') {
+                    rootCtx.effect(() => rootCtx.on('loader/volatile-update', listener));
+                }
+                else {
+                    rootCtx.on('loader/volatile-update', listener);
                 }
             }
-            const key = st.name + (st.window ? ':' + st.window.pauseAt : '');
-            if (key !== S.lastStateKey) {
-                const prevName = S.lastStateKey.split(':')[0];
-                S.lastStateKey = key;
-                if (st.name === 'PAUSED' && prevName !== 'PAUSED') {
-                    goals.freeze(st.window);
-                }
-                else if (st.name !== 'PAUSED' && prevName === 'PAUSED') {
-                    goals.unfreeze();
-                }
-                console.log('[save-money] state -> ' + key);
+        }
+        catch (e) {
+            console.error('[save-money] could not subscribe to volatile config updates: ' + String((e && e.message) || e));
+        }
+        const start = (ctx, timer) => applyWithTimer(ctx, timer, config, (handler) => { onVolatileUpdate = handler; });
+        if (!waitForTimerService(rootCtx, start)) {
+            console.error('[save-money] host apply aborted: timer service unavailable');
+        }
+    }
+function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
+    // ---- Config (src/config.ts) ----
+    // The Loader passes this row's config to apply(ctx, config); the config
+    // controller owns defaults/validation and saves through the optional
+    // configEditor service. `cfg` below is its live config object.
+    const getFs = () => ctx.get('fs');
+    let injectedEditor = undefined;
+    const getConfigEditor = () => {
+        try {
+            const svc = ctx.get('configEditor');
+            if (svc)
+                return svc;
+        }
+        catch (e) { /* optional service lookup */ }
+        return injectedEditor;
+    };
+    const getEntry = () => {
+        try {
+            return ctx.fiber && ctx.fiber.entry;
+        }
+        catch (e) {
+            return undefined;
+        }
+    };
+    const cfgRef = createConfig(initialConfig, {
+        getConfigEditor,
+        getEntry,
+        // Wake suspended requests whenever a config change opens the gate
+        // (disable / window change / re-enable). Late-bound: the gate is
+        // created below; the callback runs at apply time, after this apply().
+        onConfigOpened: () => {
+            if (gate && !gate.gateClosedAt(new Date()))
+                gate.wakeGateWaiters();
+        },
+    });
+    const cfg = cfgRef.cfg;
+    // Stable identity of this apply() instance (diagnostics + hot-update
+    // verification): a volatile config edit must leave it unchanged.
+    const instanceId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+    const applyConfig = async (patch) => {
+        const r = await cfgRef.apply(patch);
+        // Re-activation resets the one-shot "end this save mode" state: when
+        // `enabled` goes false -> true, the user gets a deterministic way to
+        // re-arm saving money (e.g. after skipping a window during a test).
+        if (r && r.ok && patch && patch.enabled === true) {
+            if (S.endWindowUntil > 0 || S.endWindowKey !== null) {
+                S.endWindowUntil = 0;
+                S.endWindowKey = null;
+                console.log('[save-money] re-enabled: end-this-save-mode state reset');
             }
         }
-        // ---------- Request-level gate (src/gate.ts) ----------
-        // Event-driven suspension, never throws, zero timer dependencies — full
-        // implementation notes live in the module.
-        const gate = createGate({
-            ctx,
-            getCfg: () => cfg,
-            computeRawStateLocal,
-            // Called for EVERY llm/stream request (also exempted tiers — real
-            // usage): marks the balance stale for the client, records the last
-            // provider, and timestamps local activity (feeds the spend bars).
-            onRequest: (options) => {
-                S.balanceDirty = true;
-                S.lastActivityAt = Date.now();
-                try {
-                    S.lastRequestProvider = (options && typeof options.provider === 'string' && options.provider.length > 0)
-                        ? options.provider
-                        : null;
-                }
-                catch (e) {
-                    S.lastRequestProvider = null;
-                }
-            },
-        });
-        gate.install();
-        // Unload: restore any goals this plugin froze (fail-open, never hang).
-        ctx.effect(() => {
-            return () => {
-                if (S.pauseRecord && S.pauseRecord.paused && S.pauseRecord.paused.length > 0) {
-                    console.log('[save-money] plugin unloading: restoring paused goals');
-                    goals.unfreeze();
-                }
-            };
-        });
-        // ---------- Startup reconciliation + owned timers ----------
-        // ctx.timer.timeout/interval are fiber effects cleaned up automatically on
-        // dispose, but hot-updates (run/update) must not rely on that: save both
-        // disposers and call them explicitly in the unload effect, so a repeated
-        // update can never leak a 60s tick or a boot timeout.
-        ctx.effect(() => {
-            const boot = ctx.timer.timeout(() => {
-                // Load the persisted config first, then run startup reconciliation.
-                // Balance history loads in parallel (keyId-gated; independent of config).
-                void loadConfig().then(() => {
-                    if (cfg.reconcileOnStart) {
-                        const r = goals.reconcile();
-                        if (r.restored > 0)
-                            console.log('[save-money] startup reconcile restored ' + r.restored + ' goal(s)');
-                    }
-                });
-                void tracker.load();
-            }, 100);
-            const tick = ctx.timer.interval(() => {
-                try {
-                    // Fallback release: whenever the gate is open (window ended /
-                    // disabled / end-window active) wake the waiters — this MUST run
-                    // before the enabled check, so disabling also releases waiters and
-                    // suspended requests never hang forever.
-                    if (!gate.gateClosedAt(new Date()))
-                        gate.wakeGateWaiters();
-                    if (!cfg.enabled)
-                        return;
-                    onTick(new Date());
-                }
-                catch (e) {
-                    // A timer callback is a host callback: an escaping exception would
-                    // be an uncaughtException and crash the harness. Log and continue.
-                    console.error('[save-money] tick failed: ' + String((e && e.message) || e));
-                }
-            }, 60000);
-            return () => {
-                for (const dispose of [boot, tick]) {
-                    try {
-                        dispose();
-                    }
-                    catch (e) { /* unload must never throw */ }
-                }
-            };
-        });
-        // fs may activate AFTER the 100ms boot timer on compositions where the
-        // save-money row precedes the base bundle's fs-sandbox row. Wait for the
-        // service and run the same boot load + reconcile then — loadConfig is
-        // idempotent, so the second run only fills the gap of the first attempt.
-        if (typeof ctx.inject === 'function') {
-            // Bind keeps `this` (the ctx) when Cordis calls the returned inject
-            // function, and gives the closure a non-optional reference so the
-            // strict-null check in the delayed callback is satisfied.
-            const inject = ctx.inject.bind(ctx);
-            ctx.effect(() => inject(['fs'], (sub) => {
-                sub.effect(() => {
-                    void loadConfig().then(() => {
-                        if (cfg.reconcileOnStart) {
-                            const r = goals.reconcile();
-                            if (r.restored > 0)
-                                console.log('[save-money] late-fs reconcile restored ' + r.restored + ' goal(s)');
-                        }
-                    });
-                });
-            }));
-        }
-        // ---------- Status ----------
-        function status(now) {
-            const st = computeRawStateLocal(now);
-            const col = goals.collectTasks();
-            const out = {
-                enabled: cfg.enabled,
-                state: st.name,
-                reason: st.reason || null,
-                gate: gate.gateClosedAt(now) ? 'closed' : 'open',
-                gateInstalled: gate.gateInstalled,
-                // Diagnostics (runtime workspace resolution) — helps verify where the
-                // config file is loaded from / persisted to. resolveWorkspaceRoot is
-                // async (pointer + fs probes), so report the last resolved value.
-                workspaceRoot: cfgRef.resolvedConfigDir || cfgRef.defaultWorkspaceRoot,
-                configLoaded: cfgRef.configLoaded,
-                configPath: cfgRef.configPath,
-                nowUTC: now.toISOString(),
-                nowLocal: String(now),
-                busy: col.ok ? (col.tasks.length > 0) : null,
-                activeGoals: col.ok ? col.tasks.filter((t) => t.phase === 'active').length : null,
-            };
-            // Balance staleness signal: true when a user message arrived since the
-            // last balance query (the client refreshes on the next poll).
-            out.balanceDirty = S.balanceDirty;
-            if (st.window) {
-                const tz = st.window.timezone || cfg.timezone;
-                const wc = wallClock(tz, now);
-                const pUTC = wallToUTC(tz, wc.y, wc.mo, wc.d, parseHHMM(st.window.pauseAt));
-                const rUTC = wallToUTC(tz, wc.y, wc.mo, wc.d, parseHHMM(st.window.resumeAt));
-                out.window = {
-                    pauseAt: st.window.pauseAt,
-                    resumeAt: st.window.resumeAt,
-                    timezone: tz,
-                    pauseUTC: new Date(pUTC).toISOString(),
-                    resumeUTC: new Date(rUTC).toISOString(),
-                };
-            }
-            if (st.name === 'WARN')
-                out.minutesToPause = st.minutesToPause;
-            if (S.endWindowUntil > now.getTime())
-                out.endWindowUntil = new Date(S.endWindowUntil).toISOString();
-            out.pauseRecord = S.pauseRecord ? {
-                at: S.pauseRecord.at,
-                window: S.pauseRecord.window,
-                pausedCount: (S.pauseRecord.paused || []).length,
-                paused: (S.pauseRecord.paused || []).map((p) => ({ sessionId: p.sessionId, goalId: p.goalId })),
-            } : null;
-            out.config = snapshot();
-            return out;
-        }
-        // ---- Host RPC (dynamic-plugin form: harness sandbox) + HTTP endpoints
-        // ---- (official bundle form ONLY: same-origin webServer /save-money/*;
-        //      the dynamic Client half never registers host routes).
-        const harnessApi = typeof harness !== 'undefined' ? harness : null;
-        if (harnessApi) {
-            ctx.effect(() => harnessApi.handle('save-money/status', async () => status(new Date())));
-            ctx.effect(() => harnessApi.handle('save-money/configure', async (args) => applyConfig(unwrap(args) || {})));
-        }
-        const webServer = ctx.get('webServer');
-        // The plugin row only injects timer, so in the official bundle form apply()
-        // can run BEFORE the webServer service is registered. Register the HTTP
-        // endpoints via Cordis' inject() dependency waiting — it runs the callback
-        // as soon as webServer is available, so the bundled Client half never sees
-        // 404s. Skipped entirely in the dynamic form (harnessApi present).
-        const httpDeps = {
-            status: () => status(new Date()),
-            balanceQuery: () => tracker.query(),
-            applyConfig,
-            endWindowHandler: () => endWindowHandler(),
-        };
-        if (!harnessApi && webServer && typeof webServer.register === 'function') {
-            ctx.effect(() => registerHttpEndpoints(webServer, httpDeps));
-        }
-        else if (!harnessApi && typeof ctx.inject === 'function') {
-            ctx.inject(['webServer'], (sub) => {
-                sub.effect(() => registerHttpEndpoints(sub.get('webServer'), httpDeps));
-            });
-        }
-        // UTC instant of a window's resumeAt (handles midnight-crossing windows).
-        const endWindowUntilUTC = (w, tz, baseWc, dayOffset) => {
-            const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt);
-            const off = dayOffset + (r < p ? 1 : 0);
-            const base = new Date(Date.UTC(baseWc.y, baseWc.mo - 1, baseWc.d + off));
-            return wallToUTC(tz, base.getUTCFullYear(), base.getUTCMonth() + 1, base.getUTCDate(), r);
-        };
-        // "End this save mode" — one-shot, current window only: paused →
-        // immediately resumes frozen goals and clears the record; pause upcoming
-        // (WARN) → cancels it; no active window → nothing happens (never touches
-        // later windows). The window is skipped until its resumeAt; the persistent
-        // `enabled` flag is untouched.
-        const endWindowHandler = async () => {
-            const now = new Date();
-            const raw = computeRawStateLocal(now);
-            if (!raw.window) {
-                console.log('[save-money] end-window: no active window');
-                return { ok: false, message: 'no active pause window to end', ...status(now) };
-            }
-            const tz = raw.window.timezone || cfg.timezone;
-            const wc = wallClock(tz, now);
-            S.endWindowUntil = endWindowUntilUTC(raw.window, tz, wc, 0);
-            S.endWindowKey = windowKey(raw.window, tz);
-            if (S.lastStateKey.split(':')[0] === 'PAUSED') {
-                S.lastStateKey = 'NORMAL';
-                goals.unfreeze();
-            }
-            gate.wakeGateWaiters(); // the gate is now open (endWindowUntil), release immediately
-            console.log('[save-money] ended save mode for this window until ' + new Date(S.endWindowUntil).toISOString());
-            return status(new Date());
-        };
-        if (harnessApi) {
-            ctx.effect(() => harnessApi.handle('save-money/end-window', async () => endWindowHandler()));
-        }
-        // ---- Account balance (src/balance-host.ts transport +
-        //      src/balance-tracker.ts sampling/persist/query) ----
-        // The balance display is opt-in (cfg.showBalance, persisted, default off):
-        // when off, the query reports unavailable so the UI hides the balance.
-        // Every failure returns ok:false and never throws.
-        const tracker = createBalanceTracker(ctx, S, { getFs, getCfg: () => cfg, sandbox: !!harnessApi });
-        // Unload: force-flush the dirty history (async best-effort).
-        ctx.effect(() => {
-            return () => {
-                if (S.historyDirty)
-                    void tracker.persist();
-            };
-        });
-        // Backend 5-minute sampler: only while the balance display is on
-        // (skipped when off — no upstream requests are produced).
-        ctx.effect(() => {
-            const dispose = ctx.timer.interval(() => {
-                if (cfg.showBalance)
-                    void tracker.sample();
-            }, 300000);
-            return () => {
-                try {
-                    dispose();
-                }
-                catch (e) { /* unload must never throw */ }
-            };
-        });
-        // Write throttle: same 5-minute cadence as the sampler; only writes when
-        // dirty (less disk IO).
-        ctx.effect(() => {
-            const dispose = ctx.timer.interval(() => {
-                if (S.historyDirty)
-                    void tracker.persist();
-            }, 300000);
-            return () => {
-                try {
-                    dispose();
-                }
-                catch (e) { /* unload must never throw */ }
-            };
-        });
-        if (harnessApi) {
-            ctx.effect(() => harnessApi.handle('save-money/balance', async () => tracker.query()));
-        }
-        // ---- Dynamic tools (src/host-tools.ts) ----
-        createToolRegistrar({
-            harnessApi,
-            ctx,
-            status: () => status(new Date()),
-            configure: (args) => applyConfig(unwrap(args) || {}),
-            onTick: () => { onTick(new Date()); },
-            endWindowHandler,
+        if (r && r.ok)
+            applyRuntimeConfigChange();
+        return r;
+    };
+    const snapshot = () => cfgRef.snapshot();
+    const unwrap = (args) => (args && typeof args === 'object' && args.arguments && typeof args.arguments === 'object' ? args.arguments : args);
+    // "End this save mode" state — one-shot, in-memory only (never persisted):
+    // applies to the exact window it was invoked for (matched by key), expires
+    // at that window's resumeAt, and leaves the persistent `enabled` flag
+    // untouched. The next window (today or later) is unaffected.
+    // Shared plugin state (cross-module): consumed by the goal manager, the
+    // request gate and the balance tracker.
+    const S = {
+        endWindowUntil: 0,
+        endWindowKey: null,
+        lastStateKey: 'NORMAL',
+        pauseRecord: null,
+        balanceDirty: false,
+        lastRequestProvider: null,
+        lastActivityAt: 0,
+        historyDirty: false,
+    };
+    // ---------- Goals: freeze/resume/reconcile (src/host-goals.ts) ----------
+    const goals = createGoalManager(ctx, S, () => cfg);
+    // ---------- State computation ----------
+    // Pure decision logic lives in src/state.ts (computeRawState); here we
+    // wrap it to feed the live config + end-this-save-mode state.
+    function computeRawStateLocal(now) {
+        return computeRawState(now, {
+            enabled: cfg.enabled,
+            timezone: cfg.timezone,
+            warnMinutes: cfg.warnMinutes,
+            windows: cfg.windows,
+            activeDays: cfg.activeDays,
+            endWindowUntil: S.endWindowUntil,
+            endWindowKey: S.endWindowKey,
         });
     }
+    function onTick(now) {
+        const raw = computeRawStateLocal(now);
+        let st = raw;
+        if (raw.name === 'PAUSED') {
+            if (!S.pauseRecord) {
+                const col = goals.collectTasks();
+                if (!col.ok || col.tasks.length === 0)
+                    st = { name: 'NORMAL', reason: 'no-task' };
+            }
+        }
+        const key = st.name + (st.window ? ':' + st.window.pauseAt : '');
+        if (key !== S.lastStateKey) {
+            const prevName = S.lastStateKey.split(':')[0];
+            S.lastStateKey = key;
+            if (st.name === 'PAUSED' && prevName !== 'PAUSED') {
+                goals.freeze(st.window);
+            }
+            else if (st.name !== 'PAUSED' && prevName === 'PAUSED') {
+                goals.unfreeze();
+            }
+            console.log('[save-money] state -> ' + key);
+        }
+    }
+    // ---------- Request-level gate (src/gate.ts) ----------
+    // Event-driven suspension, never throws, zero timer dependencies — full
+    // implementation notes live in the module.
+    const gate = createGate({
+        ctx,
+        getCfg: () => cfg,
+        computeRawStateLocal,
+        // Called for EVERY llm/stream request (also exempted tiers — real
+        // usage): marks the balance stale for the client, records the last
+        // provider, and timestamps local activity (feeds the spend bars).
+        onRequest: (options) => {
+            S.balanceDirty = true;
+            S.lastActivityAt = Date.now();
+            try {
+                S.lastRequestProvider = (options && typeof options.provider === 'string' && options.provider.length > 0)
+                    ? options.provider
+                    : null;
+            }
+            catch (e) {
+                S.lastRequestProvider = null;
+            }
+        },
+    });
+    gate.install();
+    /**
+     * Apply a config change to the live state machine immediately: release the
+     * gate when the new config leaves it open, then freeze/unfreeze goals
+     * according to the new window state (also covers disable -> unfreeze).
+     */
+    function applyRuntimeConfigChange() {
+        try {
+            if (!gate.gateClosedAt(new Date()))
+                gate.wakeGateWaiters();
+            onTick(new Date());
+        }
+        catch (e) {
+            console.error('[save-money] applying config change failed: ' + String((e && e.message) || e));
+        }
+    }
+    if (bindVolatile) {
+        bindVolatile((_paths) => {
+            let changed = false;
+            try {
+                changed = cfgRef.syncFromLive();
+            }
+            catch (e) {
+                console.error('[save-money] volatile config sync failed: ' + String((e && e.message) || e));
+                return;
+            }
+            if (changed)
+                applyRuntimeConfigChange();
+        });
+    }
+    // Unload: restore any goals this plugin froze (fail-open, never hang).
+    ctx.effect(() => {
+        return () => {
+            if (S.pauseRecord && S.pauseRecord.paused && S.pauseRecord.paused.length > 0) {
+                console.log('[save-money] plugin unloading: restoring paused goals');
+                goals.unfreeze();
+            }
+        };
+    });
+    // One-shot guards shared by the boot timer and late-service callbacks.
+    let historyLoadStarted = false;
+    let didBootReconcile = false;
+    function loadTrackerOnce() {
+        if (historyLoadStarted)
+            return;
+        historyLoadStarted = true;
+        void tracker.load();
+    }
+    // ---------- Startup reconciliation + owned timers ----------
+    // timer.timeout/interval are fiber effects cleaned up automatically on
+    // dispose, but hot-updates (run/update) must not rely on that: save both
+    // disposers and call them explicitly in the unload effect, so a repeated
+    // update can never leak a 60s tick or a boot timeout.
+    ctx.effect(() => {
+        const boot = timer.timeout(() => {
+            // Row config already arrived through apply(); run startup reconciliation
+            // and load the account balance history (keyId-gated, independent of config).
+            if (cfg.reconcileOnStart && !didBootReconcile) {
+                didBootReconcile = true;
+                const r = goals.reconcile();
+                if (r.restored > 0)
+                    console.log('[save-money] startup reconcile restored ' + r.restored + ' goal(s)');
+            }
+            loadTrackerOnce();
+        }, 100);
+        const tick = timer.interval(() => {
+            try {
+                // Fallback release: whenever the gate is open (window ended /
+                // disabled / end-window active) wake the waiters — this MUST run
+                // before the enabled check, so disabling also releases waiters and
+                // suspended requests never hang forever.
+                if (!gate.gateClosedAt(new Date()))
+                    gate.wakeGateWaiters();
+                // Run the state machine even while disabled so a disable during a
+                // paused window still unfreezes goals instead of leaving them stuck.
+                onTick(new Date());
+            }
+            catch (e) {
+                // A timer callback is a host callback: an escaping exception would
+                // be an uncaughtException and crash the harness. Log and continue.
+                console.error('[save-money] tick failed: ' + String((e && e.message) || e));
+            }
+        }, 60000);
+        return () => {
+            for (const dispose of [boot, tick]) {
+                try {
+                    dispose();
+                }
+                catch (e) { /* unload must never throw */ }
+            }
+        };
+    });
+    // Optional services arrive late on some compositions. configEditor is
+    // OPTIONAL (never in the main inject): track it when it appears so saves
+    // work even if this row activated before it.
+    if (typeof ctx.inject === 'function') {
+        // Bind keeps `this` (the ctx) when Cordis calls the returned inject
+        // function, and gives the closure a non-optional reference so the
+        // strict-null check in the delayed callback is satisfied.
+        const inject = ctx.inject.bind(ctx);
+        ctx.effect(() => inject(['configEditor'], (sub) => {
+            try {
+                injectedEditor = sub && typeof sub.get === 'function' ? sub.get('configEditor') : undefined;
+            }
+            catch (e) { /* optional */ }
+            sub.effect(() => () => {
+                if (injectedEditor)
+                    injectedEditor = undefined;
+            });
+        }));
+    }
+    // ---------- Status ----------
+    function status(now) {
+        const st = computeRawStateLocal(now);
+        const col = goals.collectTasks();
+        const out = {
+            enabled: cfg.enabled,
+            state: st.name,
+            reason: st.reason || null,
+            gate: gate.gateClosedAt(now) ? 'closed' : 'open',
+            gateInstalled: gate.gateInstalled,
+            // Config diagnostics: the active profile's patch path (or null when
+            // the optional configEditor service is unavailable). Never a
+            // workspace JSON/pointer path.
+            configLoaded: cfgRef.configLoaded,
+            configPath: cfgRef.configPath || null,
+            configDir: cfgRef.configDir || null,
+            configEditorAvailable: cfgRef.configEditorAvailable,
+            instanceId,
+            configVolatile: !!cfgRef.hasLiveConfig,
+            nowUTC: now.toISOString(),
+            nowLocal: String(now),
+            busy: col.ok ? (col.tasks.length > 0) : null,
+            activeGoals: col.ok ? col.tasks.filter((t) => t.phase === 'active').length : null,
+        };
+        // Balance staleness signal: true when a user message arrived since the
+        // last balance query (the client refreshes on the next poll).
+        out.balanceDirty = S.balanceDirty;
+        if (st.window) {
+            const tz = st.window.timezone || cfg.timezone;
+            const wc = wallClock(tz, now);
+            const pUTC = wallToUTC(tz, wc.y, wc.mo, wc.d, parseHHMM(st.window.pauseAt));
+            const rUTC = wallToUTC(tz, wc.y, wc.mo, wc.d, parseHHMM(st.window.resumeAt));
+            out.window = {
+                pauseAt: st.window.pauseAt,
+                resumeAt: st.window.resumeAt,
+                timezone: tz,
+                pauseUTC: new Date(pUTC).toISOString(),
+                resumeUTC: new Date(rUTC).toISOString(),
+            };
+        }
+        if (st.name === 'WARN')
+            out.minutesToPause = st.minutesToPause;
+        if (S.endWindowUntil > now.getTime())
+            out.endWindowUntil = new Date(S.endWindowUntil).toISOString();
+        out.pauseRecord = S.pauseRecord ? {
+            at: S.pauseRecord.at,
+            window: S.pauseRecord.window,
+            pausedCount: (S.pauseRecord.paused || []).length,
+            paused: (S.pauseRecord.paused || []).map((p) => ({ sessionId: p.sessionId, goalId: p.goalId })),
+        } : null;
+        out.config = snapshot();
+        return out;
+    }
+    // ---- Host RPC (dynamic-plugin form: harness sandbox) + HTTP endpoints
+    // ---- (official bundle form ONLY: same-origin webServer /save-money/*;
+    //      the dynamic Client half never registers host routes).
+    const harnessApi = typeof harness !== 'undefined' ? harness : null;
+    if (harnessApi) {
+        ctx.effect(() => harnessApi.handle('save-money/status', async () => status(new Date())));
+        ctx.effect(() => harnessApi.handle('save-money/configure', async (args) => applyConfig(unwrap(args) || {})));
+    }
+    const webServer = ctx.get('webServer');
+    // The plugin row only injects timer, so in the official bundle form apply()
+    // can run BEFORE the webServer service is registered. Register the HTTP
+    // endpoints via Cordis' inject() dependency waiting — it runs the callback
+    // as soon as webServer is available, so the bundled Client half never sees
+    // 404s. Skipped entirely in the dynamic form (harnessApi present).
+    const httpDeps = {
+        status: () => status(new Date()),
+        balanceQuery: () => tracker.query(),
+        applyConfig,
+        endWindowHandler: () => endWindowHandler(),
+    };
+    if (!harnessApi && webServer && typeof webServer.register === 'function') {
+        ctx.effect(() => registerHttpEndpoints(webServer, httpDeps));
+    }
+    else if (!harnessApi && typeof ctx.inject === 'function') {
+        ctx.inject(['webServer'], (sub) => {
+            sub.effect(() => registerHttpEndpoints(sub.get('webServer'), httpDeps));
+        });
+    }
+    // UTC instant of a window's resumeAt (handles midnight-crossing windows).
+    const endWindowUntilUTC = (w, tz, baseWc, dayOffset) => {
+        const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt);
+        const off = dayOffset + (r < p ? 1 : 0);
+        const base = new Date(Date.UTC(baseWc.y, baseWc.mo - 1, baseWc.d + off));
+        return wallToUTC(tz, base.getUTCFullYear(), base.getUTCMonth() + 1, base.getUTCDate(), r);
+    };
+    // "End this save mode" — one-shot, current window only: paused →
+    // immediately resumes frozen goals and clears the record; pause upcoming
+    // (WARN) → cancels it; no active window → nothing happens (never touches
+    // later windows). The window is skipped until its resumeAt; the persistent
+    // `enabled` flag is untouched.
+    const endWindowHandler = async () => {
+        const now = new Date();
+        const raw = computeRawStateLocal(now);
+        if (!raw.window) {
+            console.log('[save-money] end-window: no active window');
+            return { ok: false, message: 'no active pause window to end', ...status(now) };
+        }
+        const tz = raw.window.timezone || cfg.timezone;
+        const wc = wallClock(tz, now);
+        S.endWindowUntil = endWindowUntilUTC(raw.window, tz, wc, 0);
+        S.endWindowKey = windowKey(raw.window, tz);
+        if (S.lastStateKey.split(':')[0] === 'PAUSED') {
+            S.lastStateKey = 'NORMAL';
+            goals.unfreeze();
+        }
+        gate.wakeGateWaiters(); // the gate is now open (endWindowUntil), release immediately
+        console.log('[save-money] ended save mode for this window until ' + new Date(S.endWindowUntil).toISOString());
+        return status(new Date());
+    };
+    if (harnessApi) {
+        ctx.effect(() => harnessApi.handle('save-money/end-window', async () => endWindowHandler()));
+    }
+    // ---- Account balance (src/balance-host.ts transport +
+    //      src/balance-tracker.ts sampling/persist/query) ----
+    // The balance display is opt-in (cfg.showBalance, persisted, default off):
+    // when off, the query reports unavailable so the UI hides the balance.
+    // Every failure returns ok:false and never throws.
+    const tracker = createBalanceTracker(ctx, S, { getFs, getCfg: () => cfg, sandbox: !!harnessApi });
+    // Pick up a late fs for the balance history (the config no longer depends
+    // on fs). Registered after tracker creation so an immediately-ready fs
+    // never touches tracker before initialization.
+    if (typeof ctx.inject === 'function') {
+        const inject = ctx.inject.bind(ctx);
+        ctx.effect(() => inject(['fs'], (sub) => {
+            sub.effect(() => {
+                loadTrackerOnce();
+                if (cfg.reconcileOnStart && !didBootReconcile) {
+                    didBootReconcile = true;
+                    const r = goals.reconcile();
+                    if (r.restored > 0)
+                        console.log('[save-money] late-fs reconcile restored ' + r.restored + ' goal(s)');
+                }
+            });
+        }));
+    }
+    // Unload: force-flush the dirty history (async best-effort).
+    ctx.effect(() => {
+        return () => {
+            if (S.historyDirty)
+                void tracker.persist();
+        };
+    });
+    // Backend 5-minute sampler: only while the balance display is on
+    // (skipped when off — no upstream requests are produced).
+    ctx.effect(() => {
+        const dispose = timer.interval(() => {
+            if (cfg.showBalance)
+                void tracker.sample();
+        }, 300000);
+        return () => {
+            try {
+                dispose();
+            }
+            catch (e) { /* unload must never throw */ }
+        };
+    });
+    // Write throttle: same 5-minute cadence as the sampler; only writes when
+    // dirty (less disk IO).
+    ctx.effect(() => {
+        const dispose = timer.interval(() => {
+            if (S.historyDirty)
+                void tracker.persist();
+        }, 300000);
+        return () => {
+            try {
+                dispose();
+            }
+            catch (e) { /* unload must never throw */ }
+        };
+    });
+    if (harnessApi) {
+        ctx.effect(() => harnessApi.handle('save-money/balance', async () => tracker.query()));
+    }
+    // ---- Dynamic tools (src/host-tools.ts) ----
+    createToolRegistrar({
+        harnessApi,
+        ctx,
+        status: () => status(new Date()),
+        configure: (args) => applyConfig(unwrap(args) || {}),
+        onTick: () => { onTick(new Date()); },
+        endWindowHandler,
+    });
+}

@@ -21,6 +21,7 @@ presetUpgraded: '이전 창 {n}개를 여유 포함 버전으로 업그레이드
 presetAdded: 'DeepSeek 프리셋 창 {n}개를 추가했습니다(비활성화 상태. 「활성화」를 직접 체크하세요).',
 applyFailed: '적용 실패:',
 savedMsg: '창 {n}개를 저장했습니다.',
+saveFailed: '저장 실패: ',
 enable: '활성화',
 timezone: '시간대',
 language: '언어',
