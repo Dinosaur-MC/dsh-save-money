@@ -16,6 +16,8 @@
 export const CONFIG_PATCH_KEYS = [
   'enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart',
   'lang', 'showBalance', 'modelApply', 'activeDays',
+  'holidayCalendar', 'customHolidays', 'customWorkdays',
+  'holidayAutoUpdate', 'holidayUpdateUrl',
 ] as const
 
 function isRecord(value: unknown): value is Record<string, any> {

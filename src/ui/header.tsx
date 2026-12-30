@@ -16,6 +16,7 @@
 
 declare const React: any
 declare const window: any
+declare const document: any
 declare function wallClock(tz: string, date: Date): { y: number; mo: number; d: number; weekday: number; minutes: number }
 declare function renderBalanceElement(balance: any, React: any): any | null
 declare function balanceDetailLines(balance: any, labels?: { h1: string; m10: string; h24: string }): string[] | null
@@ -32,16 +33,83 @@ export function createHeaderEntry(deps: any, subs: any) {
     const st = props.st
     const actions = props.actions
     const onRefresh = props.onRefresh || (() => {})
-    const [open, setOpen] = React.useState(false)
-    const [barsOpen, setBarsOpen] = React.useState(false)
+    // One popup at a time: null | 'settings' | 'bars'. The two used to be
+    // independent booleans, so opening one over the other stacked two
+    // panels at the same fixed spot.
+    const [popup, setPopup] = React.useState(null)
+    const [popupPos, setPopupPos] = React.useState({ right: 16, top: 56 })
+    const settingsAnchorRef = React.useRef(null)
+    const balanceAnchorRef = React.useRef(null)
+    const popupRef = React.useRef(null)
     const b = badgeInfo(st)
-    // "Save" + symbol + status text all use the state color
-    const text = React.createElement('span', {
-      onClick: () => setOpen(!open),
+    // Anchor the panel under its own trigger and clamp it inside the viewport
+    // instead of using a hard-coded top/right that can miss or overflow.
+    const computePopupPos = (rect: any, desiredWidth: number) => {
+      const vw = typeof window !== 'undefined' && window && typeof window.innerWidth === 'number' ? window.innerWidth : 1024
+      const vh = typeof window !== 'undefined' && window && typeof window.innerHeight === 'number' ? window.innerHeight : 768
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        return { right: Math.max(8, Math.min(16, vw - desiredWidth - 8)), top: 56 }
+      }
+      const right = Math.max(8, Math.min(Math.max(8, vw - desiredWidth - 8), vw - rect.right))
+      const top = Math.max(8, Math.min(vh - 140, rect.bottom + 8))
+      return { right, top }
+    }
+    const rectFromEvent = (e: any) => {
+      const candidates = [e && e.currentTarget, e && e.target]
+      for (const el of candidates) {
+        try {
+          const r = el && typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
+          if (r && (r.width > 0 || r.height > 0)) return r
+        } catch (err) { /* ignore */ }
+      }
+      return null
+    }
+    const openSettings = (e: any) => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
+      if (popup === 'settings') { setPopup(null); return }
+      setPopupPos(computePopupPos(rectFromEvent(e), 380))
+      setPopup('settings')
+      onRefresh()
+    }
+    const closePopup = () => setPopup(null)
+    // Click outside or press Escape to close. Clicks inside the panel and on
+    // either trigger are left to the normal handlers (so toggles still work).
+    React.useEffect(() => {
+      if (!popup) return undefined
+      const inside = (anchor: any, target: any) => !!(anchor && target && typeof anchor.contains === 'function' && anchor.contains(target))
+      const onPointerDown = (ev: any) => {
+        const target = ev && ev.target
+        if (inside(popupRef.current, target) || inside(settingsAnchorRef.current, target) || inside(balanceAnchorRef.current, target)) return
+        setPopup(null)
+      }
+      const onKeyDown = (ev: any) => { if (ev && ev.key === 'Escape') setPopup(null) }
+      const onResize = () => setPopup(null)
+      if (typeof document !== 'undefined') {
+        document.addEventListener('pointerdown', onPointerDown, true)
+        document.addEventListener('keydown', onKeyDown)
+      }
+      if (typeof window !== 'undefined') window.addEventListener('resize', onResize)
+      return () => {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('pointerdown', onPointerDown, true)
+          document.removeEventListener('keydown', onKeyDown)
+        }
+        if (typeof window !== 'undefined') window.removeEventListener('resize', onResize)
+      }
+    }, [popup])
+    // "Save" + symbol + status text all use the state color; rendered as a
+    // real button so it is keyboard reachable with an expanded state.
+    const text = React.createElement('button', {
+      type: 'button',
+      ref: settingsAnchorRef,
+      onClick: openSettings,
+      'aria-haspopup': 'dialog',
+      'aria-expanded': popup === 'settings',
       style: {
         color: b.color, fontSize: '13px', fontWeight: 700, whiteSpace: 'nowrap',
         padding: '4px 8px', cursor: 'pointer', borderRadius: '6px',
         border: '1px solid ' + b.color, marginRight: '8px',
+        background: 'transparent', fontFamily: 'inherit', lineHeight: '1.4',
         pointerEvents: 'auto',
       },
       title: t('headerTitle', { status: b.text }),
@@ -72,6 +140,19 @@ export function createHeaderEntry(deps: any, subs: any) {
       && st.balance.ok === true
       && (st.balance.provider === null || st.balance.provider === undefined || st.balance.provider === 'deepseek-official'))
     const balanceEl = balVisible ? renderBalanceElement(st.balance, React) : null
+    // If the balance disappears (provider switch / credential loss), do not
+    // leave a phantom chart popup state behind.
+    React.useEffect(() => {
+      if (popup === 'bars' && !balanceEl) setPopup(null)
+    }, [popup, balVisible])
+    const openBars = (e: any) => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
+      setBalTip(null)
+      if (popup === 'bars') { setPopup(null); return }
+      setPopupPos(computePopupPos(rectFromEvent(e), 420))
+      setPopup('bars')
+      onRefresh()
+    }
     const balCard = (() => {
       if (!balTip || !balanceEl) return null
       const lines = balanceDetailLines(st.balance, { h1: t('spendH1'), m10: t('spendM10'), h24: t('spendH24') })
@@ -109,47 +190,45 @@ export function createHeaderEntry(deps: any, subs: any) {
         style: i === 0 ? { fontWeight: 700 } : { color: 'var(--dsw-alias-label-secondary)' },
       }, ln)))
     })()
-    const pop = open
+    const popupBaseStyle = {
+      position: 'fixed', right: popupPos.right, top: popupPos.top,
+      // bg-layer-2: pure white in light themes, coordinated dark in dark
+      // themes — follows the theme automatically
+      background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
+      borderRadius: '10px',
+      boxShadow: '0 6px 24px rgba(0,0,0,0.35)', padding: '4px 8px 8px',
+      zIndex: 10000, border: '1px solid var(--dsw-alias-border-l1)',
+      maxHeight: 'min(70vh, calc(100vh - 72px))', overflowY: 'auto', pointerEvents: 'auto',
+    }
+    const popupHeader = (title: string) => React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 6px 0' } },
+      React.createElement('span', { style: { fontSize: '13px', fontWeight: 700 } }, title),
+      React.createElement('button', {
+        type: 'button',
+        onClick: closePopup,
+        'aria-label': t('close'),
+        style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '14px', color: 'var(--dsw-alias-label-secondary)', pointerEvents: 'auto' },
+      }, '✕'),
+    )
+    const pop = popup === 'settings'
       ? React.createElement('div', {
-          style: {
-            position: 'fixed', right: '16px', top: '56px', width: '380px',
-            // bg-layer-2: pure white in light themes, coordinated dark in dark
-            // themes — follows the theme automatically
-            background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
-            borderRadius: '10px',
-            boxShadow: '0 6px 24px rgba(0,0,0,0.35)', padding: '4px 8px 8px',
-            zIndex: 10000, border: '1px solid var(--dsw-alias-border-l1)', maxHeight: '70vh', overflowY: 'auto',
-            pointerEvents: 'auto',
-          },
+          ref: popupRef,
+          role: 'dialog',
+          'aria-label': t('settingsTitle'),
+          style: { ...popupBaseStyle, width: 'min(380px, calc(100vw - 24px))' },
         },
-          React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 6px 0' } },
-            React.createElement('span', { style: { fontSize: '13px', fontWeight: 700 } }, t('settingsTitle')),
-            React.createElement('button', {
-              onClick: () => setOpen(false),
-              style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '14px', color: 'var(--dsw-alias-label-secondary)', pointerEvents: 'auto' },
-            }, '✕'),
-          ),
+          popupHeader(t('settingsTitle')),
           React.createElement(SettingsView, { st, ...actions }),
         )
       : null
     // Spend bar-chart popup (click the balance): last 8h per 10 min.
-    const chartPopup = barsOpen && balanceEl
+    const chartPopup = popup === 'bars' && balanceEl
       ? React.createElement('div', {
-          style: {
-            position: 'fixed', right: '16px', top: '56px', width: '420px',
-            background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
-            borderRadius: '10px',
-            boxShadow: '0 6px 24px rgba(0,0,0,0.35)', padding: '4px 8px 8px',
-            zIndex: 10000, border: '1px solid var(--dsw-alias-border-l1)', pointerEvents: 'auto',
-          },
+          ref: popupRef,
+          role: 'dialog',
+          'aria-label': t('barsTitle'),
+          style: { ...popupBaseStyle, width: 'min(420px, calc(100vw - 24px))' },
         },
-          React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 6px 0' } },
-            React.createElement('span', { style: { fontSize: '13px', fontWeight: 700 } }, t('barsTitle')),
-            React.createElement('button', {
-              onClick: () => setBarsOpen(false),
-              style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '14px', color: 'var(--dsw-alias-label-secondary)', pointerEvents: 'auto' },
-            }, '✕'),
-          ),
+          popupHeader(t('barsTitle')),
           React.createElement(BarChart, {
             bars: st.balance && st.balance.bars,
             timezone: st.config && st.config.timezone,
@@ -163,22 +242,22 @@ export function createHeaderEntry(deps: any, subs: any) {
       text,
       balanceEl
         ? React.createElement('div', {
+            ref: balanceAnchorRef,
+            role: 'button',
+            tabIndex: 0,
+            'aria-haspopup': 'dialog',
+            'aria-expanded': popup === 'bars',
+            'aria-label': t('barsTitle'),
             style: { display: 'contents', cursor: 'pointer' },
             onMouseEnter: updateBalTip,
             onMouseMove: updateBalTip,
             onMouseLeave: () => setBalTip(null),
-            onClick: (e: any) => {
-              e.stopPropagation()
-              setBalTip(null) // clear the hover card so it cannot cover the popup
-              setBarsOpen((v: any) => {
-                const opening = !v
-                if (opening) {
-                  // Force one refresh when opening so the chart reflects the
-                  // newest samples (the host 5-min sampler does not push).
-                  onRefresh()
-                }
-                return !v
-              }) // clicking again closes (toggle)
+            onClick: openBars,
+            onKeyDown: (e: any) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                openBars(e)
+              }
             },
           }, balanceEl, balCard)
         : null,

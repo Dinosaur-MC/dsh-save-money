@@ -51,7 +51,9 @@ export interface Dict {
   removeTitle: string
   addWindow: string
   save: string
+  close: string
   settingsTitle: string
+  generalTitle: string
   headerTitle: string
   badgeLabel: string
   sectionLabel: string
@@ -69,6 +71,20 @@ export interface Dict {
   weekdayFri: string
   weekdaySat: string
   weekdaySun: string
+  holidayTitle: string
+  holidayCnToggle: string
+  holidayHint: string
+  holidayCustom: string
+  holidayWorkday: string
+  holidayDatesPlaceholder: string
+  holidayAutoUpdate: string
+  holidayUpdateUrl: string
+  holidayUpdateUrlPlaceholder: string
+  holidaySyncOk: string
+  holidaySyncNone: string
+  holidaySyncError: string
+  holidaySyncOff: string
+  holidaySyncLoading: string
   spendH1: string
   spendM10: string
   spendH24: string

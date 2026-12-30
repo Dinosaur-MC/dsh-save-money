@@ -14,6 +14,7 @@ import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { keyFingerprint } from '../dist/balance-history.js'
+import { holidayFetchYears } from '../dist/holiday-sync.js'
 
 const require = createRequire(import.meta.url)
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -445,6 +446,14 @@ function makeMemFs(files = {}) {
   }
 }
 
+/** Wall-clock date in Asia/Shanghai (same zone as the plugin default). */
+function cnClock() {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date()).map((p) => [p.type, p.value]))
+  return { y: Number(parts.year), mo: Number(parts.month), d: Number(parts.day) }
+}
+
 /** GET /save-money/status and parse it. */
 async function getStatus(handler) {
   const res = {
@@ -470,6 +479,294 @@ async function configure(handler, patch) {
   await new Promise((r) => setTimeout(r, 20)) // let the fire-and-forget persist settle
   return JSON.parse(res._body)
 }
+
+test('holidays: scheduled sync fetches due holiday-cn years, updates status and writes the cache', async () => {
+  const clock = cnClock()
+  const dueYears = holidayFetchYears(clock, '')
+  const mem = makeMemFs()
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = 'F:/fake-dsh-home-holiday'
+  const origFetch = globalThis.fetch
+  const origRandom = Math.random
+  Math.random = () => 0
+  const calls = []
+  globalThis.fetch = async (url) => {
+    calls.push(String(url))
+    const m = /\/(\d{4})\.json/.exec(String(url))
+    const year = Number(m[1])
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        year,
+        papers: ['https://www.gov.cn/example'],
+        days: [
+          { name: '元旦', date: year + '-01-01', isOffDay: true },
+          { name: '春节', date: year + '-02-01', isOffDay: false },
+        ],
+      }),
+    }
+  }
+  try {
+    const { ctx, routes, timers } = makeCtx({ fs: mem })
+    await plugin.apply(ctx)
+    // 100ms boot timeout (loads the cache if any) must be registered before the 1500ms sync timeout.
+    const boot = timers.find((t) => t.kind === 'timeout')
+    assert.equal(boot.ms, 100)
+    boot.fn()
+    const hboot = timers.find((t) => t.kind === 'timeout' && t.ms === 1500)
+    assert.ok(hboot, 'holiday sync boot timeout registered')
+    hboot.fn()
+    const jitterTimer = timers[timers.length - 1]
+    assert.equal(jitterTimer.kind, 'timeout')
+    assert.equal(jitterTimer.ms, 0, 'zero startup jitter when Math.random is mocked to 0')
+    jitterTimer.fn()
+    await new Promise((r) => setTimeout(r, 80))
+    const tickTimer = timers.find((t) => t.kind === 'interval' && t.ms === 60000)
+    assert.ok(tickTimer, '60s tick registered')
+    // One year per sync call: remaining due years are fetched by later ticks.
+    for (let i = 1; i < dueYears.length; i++) {
+      tickTimer.fn()
+      await new Promise((r) => setTimeout(r, 80))
+    }
+    const st = await getStatus(routes[0].handler)
+    assert.equal(st.holidaySync.status, 'ok')
+    assert.deepEqual(st.holidaySync.years, dueYears.slice().sort((a, b) => a - b))
+    assert.equal(st.holidaySync.error, null)
+    for (const year of new Set(calls.map((u) => Number(/\/(\d{4})\.json$/.exec(u)[1])))) {
+      assert.ok(dueYears.includes(year), 'unexpected year requested: ' + year)
+    }
+    for (const year of dueYears) assert.ok(calls.some((u) => u.endsWith('/' + year + '.json')))
+    assert.ok(mem.writes.length >= 1)
+    for (const write of mem.writes) {
+      assert.ok(write.path.endsWith('dsh-save-money-holidays.json'))
+      assert.equal(write.options.createMode, 0o600)
+      assert.equal(write.policy.mode, 'workspace-write')
+    }
+    const cached = String(mem.files[mem.writes[0].path])
+    for (const year of dueYears) assert.ok(cached.includes(year + '-01-01'))
+  } finally {
+    globalThis.fetch = origFetch
+    Math.random = origRandom
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+  }
+})
+
+test('holidays: cached years are never re-fetched', async () => {
+  const clock = cnClock()
+  const years = [clock.y, clock.y + 1]
+  const home = join(process.cwd(), '..', 'fake-dsh-home-holiday-cached')
+  const cachePath = join(home, 'dsh-save-money-holidays.json')
+  const cache = {
+    version: 1,
+    updatedAt: '2026-12-30T00:00:00.000Z',
+    years: Object.fromEntries(years.map((y) => [y, {
+      year: y, papers: [], holidays: { [y + '-01-01']: '元旦' }, workdays: {},
+    }])),
+  }
+  const mem = makeMemFs({ [cachePath]: JSON.stringify(cache) })
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const origFetch = globalThis.fetch
+  const origRandom = Math.random
+  Math.random = () => 0
+  let fetchCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls++
+    throw new Error('must not fetch a cached year')
+  }
+  try {
+    const { ctx, routes, timers } = makeCtx({ fs: mem })
+    await plugin.apply(ctx)
+    timers.find((t) => t.kind === 'timeout' && t.ms === 100).fn()
+    timers.find((t) => t.kind === 'timeout' && t.ms === 1500).fn()
+    const jitterTimer = timers[timers.length - 1]
+    assert.equal(jitterTimer.ms, 0)
+    jitterTimer.fn()
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(fetchCalls, 0, 'all needed years are cached: no network request')
+    assert.equal(mem.writes.length, 0, 'no cache rewrite')
+    const st = await getStatus(routes[0].handler)
+    assert.deepEqual(st.holidaySync.years, years)
+    assert.equal(st.holidaySync.status, 'ok')
+    assert.equal(st.holidaySync.updatedAt, '2026-12-30T00:00:00.000Z')
+  } finally {
+    globalThis.fetch = origFetch
+    Math.random = origRandom
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+  }
+})
+
+test('holidays: legacy cache with more than two years is trimmed on load and rewritten', async () => {
+  const clock = cnClock()
+  const keepYears = [clock.y, clock.y + 1]
+  const oldYear = clock.y - 1
+  const home = join(process.cwd(), '..', 'fake-dsh-home-holiday-trim')
+  const cachePath = join(home, 'dsh-save-money-holidays.json')
+  const allYears = [oldYear, ...keepYears]
+  const cache = {
+    version: 1,
+    updatedAt: '2026-12-30T00:00:00.000Z',
+    years: Object.fromEntries(allYears.map((y) => [y, {
+      year: y, papers: [], holidays: { [y + '-01-01']: '元旦' }, workdays: {},
+    }])),
+    sources: Object.fromEntries(allYears.map((y) => [y, 'https://src/' + y])),
+  }
+  const mem = makeMemFs({ [cachePath]: JSON.stringify(cache) })
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const origFetch = globalThis.fetch
+  let fetchCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls++
+    throw new Error('trimmed cache already covers the needed years')
+  }
+  try {
+    const { ctx, routes, timers } = makeCtx({ fs: mem })
+    await plugin.apply(ctx)
+    timers.find((t) => t.kind === 'timeout' && t.ms === 100).fn()
+    await new Promise((r) => setTimeout(r, 80))
+    assert.equal(fetchCalls, 0)
+    assert.equal(mem.writes.length, 1, 'legacy cache rewritten once after trimming')
+    assert.ok(mem.writes[0].path.endsWith('dsh-save-money-holidays.json'))
+    const stored = JSON.parse(mem.files[mem.writes[0].path])
+    assert.deepEqual(Object.keys(stored.years).map(Number).sort((a, b) => a - b), keepYears)
+    assert.equal(stored.years[String(oldYear)], undefined, 'oldest year dropped')
+    assert.deepEqual(Object.keys(stored.sources).map(Number).sort((a, b) => a - b), keepYears)
+    const st = await getStatus(routes[0].handler)
+    assert.deepEqual(st.holidaySync.years, keepYears.slice().sort((a, b) => a - b))
+  } finally {
+    globalThis.fetch = origFetch
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+  }
+})
+
+test('holidays: missing current year is fetched immediately; failed attempts back off 24h; cached years skipped', async () => {
+  const clock = cnClock()
+  const currentYear = clock.y
+  const cachedYears = [currentYear + 1] // next year cached, current year missing
+  const home = join(process.cwd(), '..', 'fake-dsh-home-holiday-partial')
+  const cachePath = join(home, 'dsh-save-money-holidays.json')
+  const cache = {
+    version: 1,
+    updatedAt: '2026-12-30T00:00:00.000Z',
+    years: Object.fromEntries(cachedYears.map((y) => [y, {
+      year: y, papers: [], holidays: { [y + '-01-01']: '元旦' }, workdays: {},
+    }])),
+  }
+  const mem = makeMemFs({ [cachePath]: JSON.stringify(cache) })
+  const oldHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  const origFetch = globalThis.fetch
+  const origRandom = Math.random
+  Math.random = () => 0
+  const urls = []
+  globalThis.fetch = async (url) => {
+    urls.push(String(url))
+    return { ok: false, status: 404 }
+  }
+  try {
+    const { ctx, routes, timers } = makeCtx({ fs: mem })
+    await plugin.apply(ctx)
+    timers.find((t) => t.kind === 'timeout' && t.ms === 100).fn()
+    const hboot = timers.find((t) => t.kind === 'timeout' && t.ms === 1500)
+    hboot.fn()
+    const jitterTimer = timers[timers.length - 1]
+    assert.equal(jitterTimer.ms, 0)
+    jitterTimer.fn()
+    await new Promise((r) => setTimeout(r, 50))
+    const tickTimer = timers.find((t) => t.kind === 'interval' && t.ms === 60000)
+    tickTimer.fn() // a trigger inside the 24h retry window must not refetch
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(urls.length, 3, 'missing current year tried once through 3 mirrors; cached years skipped')
+    assert.ok(urls.every((u) => u.endsWith('/' + currentYear + '.json')), 'no request for cached years')
+    const st = await getStatus(routes[0].handler)
+    assert.deepEqual(st.holidaySync.years, cachedYears)
+    assert.equal(st.holidaySync.status, 'error', 'current year missing and fetch failed')
+    assert.match(String(st.holidaySync.error), /HTTP 404/)
+  } finally {
+    globalThis.fetch = origFetch
+    Math.random = origRandom
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+  }
+})
+
+test('holidays: failed year retries at most 7 times with jittered 24h delays', async () => {
+  const RealDate = Date
+  const origRandom = Math.random
+  const origFetch = globalThis.fetch
+  const oldHome = process.env.DSH_HOME
+  // Fixed mid-year instant so 7 retries of 24h do not cross into next year.
+  let fakeNow = RealDate.UTC(2026, 5, 15, 12, 0, 0)
+  class FakeDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(fakeNow)
+      else super(...args)
+    }
+    static now() { return fakeNow }
+  }
+  globalThis.Date = FakeDate
+  Math.random = () => 0
+  const home = join(process.cwd(), '..', 'fake-dsh-home-holiday-retry-cap')
+  const cachePath = join(home, 'dsh-save-money-holidays.json')
+  const cache = {
+    version: 1,
+    updatedAt: '2026-06-15T00:00:00.000Z',
+    years: {
+      2027: { year: 2027, papers: [], holidays: { '2027-01-01': '元旦' }, workdays: {} },
+    },
+  }
+  const mem = makeMemFs({ [cachePath]: JSON.stringify(cache) })
+  process.env.DSH_HOME = home
+  let mirrorCalls = 0
+  globalThis.fetch = async () => {
+    mirrorCalls++
+    return { ok: false, status: 404 }
+  }
+  try {
+    const { ctx, routes, timers } = makeCtx({ fs: mem })
+    await plugin.apply(ctx)
+    timers.find((t) => t.kind === 'timeout' && t.ms === 100).fn()
+    const hboot = timers.find((t) => t.kind === 'timeout' && t.ms === 1500)
+    hboot.fn()
+    const bootSync = timers[timers.length - 1]
+    assert.equal(bootSync.ms, 0)
+    bootSync.fn()
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(mirrorCalls, 3, 'initial attempt tries the 3 mirrors')
+    const tickTimer = timers.find((t) => t.kind === 'interval' && t.ms === 60000)
+    assert.ok(tickTimer)
+    // Not due after 23 hours.
+    fakeNow += 23 * 60 * 60 * 1000
+    tickTimer.fn()
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(mirrorCalls, 3, 'no retry before the 24h delay')
+    // 7 retries, each 24h apart with zero jitter in this mock.
+    for (let i = 0; i < 7; i++) {
+      fakeNow += 24 * 60 * 60 * 1000
+      tickTimer.fn()
+      await new Promise((r) => setTimeout(r, 60))
+    }
+    assert.equal(mirrorCalls, 24, 'initial attempt + 7 retries, each through 3 mirrors')
+    // Further time does not trigger an 8th retry.
+    fakeNow += 3 * 24 * 60 * 60 * 1000
+    tickTimer.fn()
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(mirrorCalls, 24, 'retry cap stops further attempts')
+    const st = await getStatus(routes[0].handler)
+    assert.equal(st.holidaySync.status, 'error', 'missing current year still reports the failure')
+  } finally {
+    globalThis.Date = RealDate
+    Math.random = origRandom
+    globalThis.fetch = origFetch
+    if (oldHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = oldHome
+  }
+})
 
 test('config: apply(ctx, row config) reads the Loader row config', async () => {
   const { ctx, routes } = makeCtx()
@@ -668,6 +965,24 @@ test('modelApply: configure updates tiers, migrates legacy opencode keys, valida
   assert.deepEqual(days.config.activeDays, [6, 7])
   const badDays = await call({ activeDays: [0, 8] })
   assert.equal(badDays.ok, false)
+  // statutory holiday configuration persists and validates dates
+  const holidays = await call({
+    holidayCalendar: 'none',
+    customHolidays: ['2026-01-01'],
+    customWorkdays: ['2026-01-04'],
+    holidayAutoUpdate: false,
+    holidayUpdateUrl: 'https://example.test/holidays/{year}.json',
+  })
+  assert.equal(holidays.ok, true)
+  assert.equal(holidays.config.holidayCalendar, 'none')
+  assert.deepEqual(holidays.config.customHolidays, ['2026-01-01'])
+  assert.deepEqual(holidays.config.customWorkdays, ['2026-01-04'])
+  assert.equal(holidays.config.holidayAutoUpdate, false)
+  assert.equal(holidays.config.holidayUpdateUrl, 'https://example.test/holidays/{year}.json')
+  const badHoliday = await call({ customHolidays: ['2026-02-30'] })
+  assert.equal(badHoliday.ok, false)
+  const badUrl = await call({ holidayUpdateUrl: 'ftp://example.test/x.json' })
+  assert.equal(badUrl.ok, false)
   // invalid value is rejected
   const bad = await call({ modelApply: { 'official-flash': 'yes' } })
   assert.equal(bad.ok, false)

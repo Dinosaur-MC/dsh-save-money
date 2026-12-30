@@ -100,10 +100,16 @@ test('config: defaults are fresh objects and coerceConfig tolerates partial/malf
   a.windows.push({ pauseAt: '08:58', resumeAt: '12:02' })
   a.modelApply['other-flash'] = true
   a.activeDays.push(6)
+  a.customHolidays.push('2026-01-01')
   assert.deepEqual(b.windows, [])
   assert.equal(b.modelApply['other-flash'], false)
   assert.deepEqual(b.activeDays, [1, 2, 3, 4, 5])
   assert.deepEqual(CONFIG_DEFAULTS.activeDays, [1, 2, 3, 4, 5])
+  assert.deepEqual(b.customHolidays, [])
+  assert.equal(CONFIG_DEFAULTS.holidayCalendar, 'CN')
+  assert.deepEqual(CONFIG_DEFAULTS.customWorkdays, [])
+  assert.equal(CONFIG_DEFAULTS.holidayAutoUpdate, true)
+  assert.equal(CONFIG_DEFAULTS.holidayUpdateUrl, '')
   const c = coerceConfig({
     enabled: 'yes', // invalid -> ignored
     timezone: 'Not/AZone', // invalid -> default
@@ -113,6 +119,11 @@ test('config: defaults are fresh objects and coerceConfig tolerates partial/malf
     showBalance: true,
     modelApply: { 'other-pro': true, 'opencode-flash': true, 'official-flash': 'nope' },
     activeDays: [0, 1, 8, 6],
+    holidayCalendar: 'none',
+    customHolidays: ['2026-01-01', 'bad', '2026-01-01', '2026-02-30'],
+    customWorkdays: ['2026-01-04'],
+    holidayAutoUpdate: false,
+    holidayUpdateUrl: 'https://example.test/holidays/{year}.json',
     windows: [{ pauseAt: '08:58', resumeAt: '12:02', days: [1, 2] }],
   })
   assert.equal(c.enabled, false)
@@ -125,6 +136,11 @@ test('config: defaults are fresh objects and coerceConfig tolerates partial/malf
   assert.equal(c.modelApply['other-pro'], true)
   assert.equal(c.modelApply['other-flash'], true, 'legacy opencode-flash migrates')
   assert.deepEqual(c.activeDays, [1, 6], 'invalid weekday entries dropped')
+  assert.equal(c.holidayCalendar, 'none')
+  assert.deepEqual(c.customHolidays, ['2026-01-01'], 'invalid/duplicate custom holidays dropped')
+  assert.deepEqual(c.customWorkdays, ['2026-01-04'])
+  assert.equal(c.holidayAutoUpdate, false)
+  assert.equal(c.holidayUpdateUrl, 'https://example.test/holidays/{year}.json')
   assert.equal(c.windows.length, 1)
 })
 
@@ -242,6 +258,15 @@ test('config: invalid patches are rejected before editor.edit; modelApply merges
     [{ reconcileOnStart: 'false' }, /reconcileOnStart must be a boolean/],
     [{ activeDays: [0, 8] }, /activeDays/],
     [{ activeDays: 'mon' }, /activeDays/],
+    [{ holidayCalendar: 'US' }, /holidayCalendar/],
+    [{ customHolidays: '2026-01-01' }, /customHolidays/],
+    [{ customHolidays: ['2026-02-30'] }, /customHolidays/],
+    [{ customWorkdays: ['not-a-date'] }, /customWorkdays/],
+    [{ customHolidays: ['2026-01-01'], customWorkdays: ['2026-01-01'] }, /both customHolidays and customWorkdays/],
+    [{ holidayAutoUpdate: 'true' }, /holidayAutoUpdate must be a boolean/],
+    [{ holidayUpdateUrl: 'ftp://example.test/holidays.json' }, /holidayUpdateUrl/],
+    [{ holidayUpdateUrl: 'https://example.test/has space.json' }, /holidayUpdateUrl/],
+    [{ holidayUpdateUrl: 42 }, /holidayUpdateUrl/],
     [{ timezone: 'No/Such_Zone' }, /timezone/],
     [{ warnMinutes: -1 }, /warnMinutes/],
     [{ showBalance: 1 }, /showBalance must be a boolean/],
@@ -364,10 +389,13 @@ test('config: failed editor save returns ok:false and does not mutate live confi
 test('fs writes: generated plugin passes FsWriteOptions as the 3rd writeText argument', () => {
   const src = readFileSync(join(root, 'src', 'balance-tracker.ts'), 'utf8')
   assert.match(src, /writeText\([^\n]*\{ createMode: 0o600 \}, undefined,/)
+  const hostSrc = readFileSync(join(root, 'src', 'host.ts'), 'utf8')
+  assert.match(hostSrc, /writeText\(target, serializeHolidayCache\(holidayCache\), \{ createMode: 0o600 \}, undefined,/)
   const built = readFileSync(join(root, 'plugin', 'index.js'), 'utf8')
   const writeCalls = built.match(/fs\.write(?:Text|Bytes)\(/g) || []
-  assert.equal(writeCalls.length, 1, 'only the ~/.dsh balance history is an fs write')
+  assert.equal(writeCalls.length, 2, 'only ~/.dsh balance history and holiday cache are fs writes')
   assert.match(built, /fs\.writeText\(target, serializeBalanceHistory\(\{ keyId: kid, points \}\), \{ createMode: 0o600 \}, undefined,\s*\{ mode: 'workspace-write', workspaceRoot: dir \}\)/)
+  assert.match(built, /fs\.writeText\(target, serializeHolidayCache\(holidayCache\), \{ createMode: 0o600 \}, undefined,\s*\{ mode: 'workspace-write', workspaceRoot: dir \}\)/)
   assert.equal(/fs\.write(?:Text|Bytes)\([^)]*undefined,\s*undefined/.test(built), false, 'no write passes undefined as the 3rd arg')
   // Old JSON/pointer config handling must be completely gone from the bundle.
   assert.equal(built.includes('save-money.config.json'), false)
@@ -388,6 +416,27 @@ test('config: no-op patches bypass configEditor entirely', async () => {
   const switched = await cfg.apply({ showBalance: false })
   assert.equal(switched.ok, true)
   assert.equal(editor.editCalls.length, 1)
+})
+
+test('config: holiday calendar and custom dates persist, normalize and reload', async () => {
+  const { editor } = makeProfileEditor({ documentPath: '/p/a/cordis.patch.yml' })
+  const cfg = createConfig({}, profileDeps(editor))
+  const out = await cfg.apply({
+    holidayCalendar: 'none',
+    customHolidays: ['2026-02-03', ' 2026-02-03 ', '2026-01-01'],
+    customWorkdays: ['2026-02-08'],
+    holidayAutoUpdate: false,
+    holidayUpdateUrl: ' https://example.test/{year}.json ',
+  })
+  assert.equal(out.ok, true)
+  assert.equal(out.config.holidayCalendar, 'none')
+  assert.deepEqual(out.config.customHolidays, ['2026-01-01', '2026-02-03'])
+  assert.deepEqual(out.config.customWorkdays, ['2026-02-08'])
+  assert.equal(out.config.holidayAutoUpdate, false)
+  assert.equal(out.config.holidayUpdateUrl, 'https://example.test/{year}.json')
+  assert.deepEqual(editor.patch.config.customHolidays, ['2026-01-01', '2026-02-03'])
+  const reloaded = createConfig(editor.patch.config, profileDeps(editor))
+  assert.deepEqual(reloaded.snapshot(), out.config)
 })
 
 test('schema: every config field is volatile and defaults match CONFIG_DEFAULTS', () => {

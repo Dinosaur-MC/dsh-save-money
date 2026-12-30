@@ -16,6 +16,8 @@
 
 import { wallClock, windowMatchesAt, nextPause, dowNum } from './core.js'
 import type { TimeWindow } from './core.js'
+import { classifyDay, dateKey } from './holidays.js'
+import type { WallClock } from './core.js'
 
 export interface RawState {
   name: 'NORMAL' | 'WARN' | 'PAUSED'
@@ -34,6 +36,18 @@ export interface StateInput {
    * Empty/absent = every day. Composed with each window's own `days` field
    * (both must match for a window to apply). */
   activeDays?: number[]
+  /** Built-in holiday calendar: 'none' or 'CN' (China statutory holidays +
+   * adjusted workdays, 2025-2027). Custom date lists override it. */
+  holidayCalendar?: string
+  /** Extra holiday dates (YYYY-MM-DD): no saving on these days. */
+  customHolidays?: string[]
+  /** Extra adjusted workdays (YYYY-MM-DD): treated as working days, ignoring
+   * activeDays and per-window `days`. */
+  customWorkdays?: string[]
+  /** Dynamic official schedule maps (cached from holiday-cn) overriding the
+   * built-in table; passed by the Host from its holiday cache. */
+  dynamicHolidays?: Record<string, string>
+  dynamicWorkdays?: Record<string, string>
   /** "End this save mode" — only affects the exact window whose key matches. */
   endWindowUntil: number
   endWindowKey: string | null
@@ -55,15 +69,24 @@ export function windowKey(w: TimeWindow, tz: string): string {
 export function computeRawState(now: Date, input: StateInput): RawState {
   const { enabled, timezone, warnMinutes, windows, activeDays, endWindowUntil, endWindowKey } = input
   if (!enabled) return { name: 'NORMAL', reason: 'disabled' }
+  const todayClock = wallClock(timezone, now)
+  const todayKind = classifyDay(dateKey(todayClock), input).kind
+  // Statutory holiday (built-in CN calendar or a custom date): no saving all
+  // day, regardless of the weekday switch / window days.
+  if (todayKind === 'holiday') {
+    return { name: 'NORMAL', reason: 'holiday-off' }
+  }
   // Global weekday switch (v1.4.4): weekends off-peak all day → no saving
   // unless the day is checked. Empty array = no active day = never pause;
   // absent/undefined = every day applies. Uses the CONFIG timezone's today.
-  if (activeDays && !activeDays.includes(dowNum(wallClock(timezone, now).weekday))) {
+  // An adjusted workday (调休上班日) overrides the weekday switch.
+  const workdayOverride = todayKind === 'workday'
+  if (!workdayOverride && activeDays && !activeDays.includes(dowNum(todayClock.weekday))) {
     return { name: 'NORMAL', reason: 'weekday-off' }
   }
   for (const w of windows) {
     const tz = w.timezone || timezone
-    if (windowMatchesAt(w, wallClock(tz, now))) {
+    if (windowMatchesAt(w, wallClock(tz, now), workdayOverride)) {
       // "End this save mode" only affects the exact window it was applied to —
       // a stale endWindowUntil must not suppress later windows.
       if (endWindowUntil > now.getTime() && endWindowKey === windowKey(w, tz)) return { name: 'NORMAL', reason: 'ended', window: w }
@@ -74,7 +97,16 @@ export function computeRawState(now: Date, input: StateInput): RawState {
   for (const w of windows) {
     const tz = w.timezone || timezone
     const wc = wallClock(tz, now)
-    const np = nextPause(w, tz, wc)
+    const np = nextPause(w, tz, wc, (day: WallClock) => {
+      const kind = classifyDay(dateKey(day), input).kind
+      if (kind === 'holiday') return false
+      // Adjusted workdays ignore both the global weekday switch and the
+      // window's own 'days' filter.
+      if (kind === 'workday') return true
+      if (activeDays && !activeDays.includes(dowNum(day.weekday))) return false
+      if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday))) return false
+      return true
+    })
     if (!np) continue
     const delta = np.dayOffset * 1440 + np.minutes - wc.minutes
     if (nearest === null || delta < nearest.delta) nearest = { delta, window: w }

@@ -34,4 +34,9 @@ export const Config = Schema.object({
         'other-vision': Schema.boolean().default(false),
     }).default({}).volatile(),
     activeDays: Schema.array(Schema.number()).default([1, 2, 3, 4, 5]).volatile(),
+    holidayCalendar: Schema.union(['none', 'CN']).default('CN').volatile(),
+    customHolidays: Schema.array(Schema.string()).default([]).volatile(),
+    customWorkdays: Schema.array(Schema.string()).default([]).volatile(),
+    holidayAutoUpdate: Schema.boolean().default(true).volatile(),
+    holidayUpdateUrl: Schema.string().default('').volatile(),
 });

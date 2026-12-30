@@ -20,9 +20,9 @@ window.__ModuleLoader__.load({
 // 'auto' (follow the browser) — see refresh() below and the settings dropdown.
 let currentLang = detectLang();
 // Plugin name + version shown next to the Save button in the settings popover.
-// '1.6.0' is replaced at build time (scripts/build.js) with the real
+// '1.7.0' is replaced at build time (scripts/build.js) with the real
 // version from package.json — never edit this literal by hand.
-const PLUGIN_VERSION = '1.6.0';
+const PLUGIN_VERSION = '1.7.0';
 // Local translator bound to the reactive language.
 const translate = (key, vars) => t(currentLang, key, vars);
 /** Timer service key compatibility: <=0.3 uses timer, 0.4-alpha.2+ uses std:timer. */
@@ -100,9 +100,12 @@ function parseHHMM(s) {
 }
 /** Sunday (0) → 7 so ISO weekday numbering is 1..7. */
 function dowNum(wd) { return wd === 0 ? 7 : wd; }
-/** True when the window is active at the given wall-clock time. */
-function windowMatchesAt(w, wc) {
-    if (w.days && w.days.length && !w.days.includes(dowNum(wc.weekday)))
+/**
+ * True when the window is active at the given wall-clock time. `ignoreDays`
+ * lets a statutory adjusted workday (调休上班日) override the weekly filter.
+ */
+function windowMatchesAt(w, wc, ignoreDays) {
+    if (!ignoreDays && w.days && w.days.length && !w.days.includes(dowNum(wc.weekday)))
         return false;
     const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt);
     if (p === null || r === null || p === r)
@@ -112,16 +115,32 @@ function windowMatchesAt(w, wc) {
         return m >= p && m < r;
     return m >= p || m < r;
 }
-/** Next pause offset (in days and minutes-of-day) for a window, or null. */
-function nextPause(w, tz, wc) {
+/**
+ * Next pause offset (in days and minutes-of-day) for a window, or null.
+ * `dayAllowed` (optional) decides whether a future date may run the window;
+ * the caller uses it for the global weekday switch, holidays and adjusted
+ * workdays. Without it only the window's own `days` filter applies.
+ */
+function nextPause(w, tz, wc, dayAllowed) {
     const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt);
     if (p === null || r === null || p === r)
         return null;
-    for (let off = 0; off <= 8; off++) {
+    for (let off = 0; off <= 60; off++) {
         const d = new Date(Date.UTC(wc.y, wc.mo - 1, wc.d + off));
-        const wd = dowNum(d.getUTCDay());
-        if (w.days && w.days.length && !w.days.includes(wd))
+        const day = {
+            y: d.getUTCFullYear(),
+            mo: d.getUTCMonth() + 1,
+            d: d.getUTCDate(),
+            weekday: d.getUTCDay(),
+            minutes: 0,
+        };
+        if (dayAllowed) {
+            if (!dayAllowed(day))
+                continue;
+        }
+        else if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday))) {
             continue;
+        }
         if (off === 0) {
             if (p > wc.minutes)
                 return { dayOffset: 0, minutes: p };
@@ -400,6 +419,8 @@ function renderBalanceElement(balance, React) {
 const CONFIG_PATCH_KEYS = [
     'enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart',
     'lang', 'showBalance', 'modelApply', 'activeDays',
+    'holidayCalendar', 'customHolidays', 'customWorkdays',
+    'holidayAutoUpdate', 'holidayUpdateUrl',
 ];
 function isRecord(value) {
     return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -598,7 +619,9 @@ const zh = {
     removeTitle: '删除该组',
     addWindow: '+ 添加窗口',
     save: '保存',
+    close: '关闭',
     settingsTitle: '省钱插件设置',
+    generalTitle: '常规',
     headerTitle: 'save-money：{status}（点击进入设置）',
     badgeLabel: '省钱 · {symbol} {text}',
     sectionLabel: '省钱插件',
@@ -614,6 +637,20 @@ const zh = {
     weekdayFri: '五',
     weekdaySat: '六',
     weekdaySun: '日',
+    holidayTitle: '法定节假日',
+    holidayCnToggle: '按中国法定节假日与调休',
+    holidayHint: '法定节假日按农历与清明节气计算；放假调休与补班日联网更新并缓存（内置 2025–2027）。',
+    holidayAutoUpdate: '自动更新节假日安排（联网）',
+    holidayUpdateUrl: '更新源',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json（留空用内置源）',
+    holidaySyncOk: '动态日历：{years}（更新于 {at}）',
+    holidaySyncNone: '动态日历：尚未下载（使用内置 2025–2027 与计算结果）',
+    holidaySyncError: '动态日历更新失败：{error}',
+    holidaySyncOff: '动态日历更新已关闭（使用内置 2025–2027 与计算结果）',
+    holidaySyncLoading: '正在更新动态日历…',
+    holidayCustom: '额外节假日',
+    holidayWorkday: '额外调休上班日',
+    holidayDatesPlaceholder: 'YYYY-MM-DD，每行一个',
     applyOfficial: '官方 API',
     applyOther: '其他 API',
     spendH1: '近1h消费',
@@ -668,7 +705,9 @@ const en = {
     removeTitle: 'Remove this window',
     addWindow: '+ Add window',
     save: 'Save',
+    close: 'Close',
     settingsTitle: 'Save-money settings',
+    generalTitle: 'General',
     headerTitle: 'save-money: {status} (click for settings)',
     badgeLabel: 'Save · {symbol} {text}',
     sectionLabel: 'Save-money',
@@ -684,6 +723,20 @@ const en = {
     weekdayFri: 'Fr',
     weekdaySat: 'Sa',
     weekdaySun: 'Su',
+    holidayTitle: 'Statutory holidays',
+    holidayCnToggle: 'Follow China statutory holidays',
+    holidayHint: 'Statutory festival days are computed from the lunar calendar and Qingming; extended days off and adjusted workdays are fetched online and cached (built-in 2025–2027).',
+    holidayAutoUpdate: 'Auto-update holiday schedule (online)',
+    holidayUpdateUrl: 'Update source',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json (blank = built-in mirrors)',
+    holidaySyncOk: 'Dynamic schedule: {years} (updated {at})',
+    holidaySyncNone: 'Dynamic schedule: not downloaded yet (using built-in 2025–2027 + computed days)',
+    holidaySyncError: 'Dynamic schedule update failed: {error}',
+    holidaySyncOff: 'Dynamic schedule update is off (using built-in 2025–2027 + computed days)',
+    holidaySyncLoading: 'Updating dynamic schedule…',
+    holidayCustom: 'Extra holidays',
+    holidayWorkday: 'Extra working days',
+    holidayDatesPlaceholder: 'YYYY-MM-DD, one per line',
     applyOfficial: 'Official API',
     applyOther: 'Other API',
     spendH1: '1h spent',
@@ -738,7 +791,9 @@ const de = {
     removeTitle: 'Fenster entfernen',
     addWindow: '+ Fenster hinzufügen',
     save: 'Speichern',
+    close: 'Schließen',
     settingsTitle: 'Sparmodus-Einstellungen',
+    generalTitle: 'Allgemein',
     headerTitle: 'save-money: {status} (klicken für Einstellungen)',
     badgeLabel: 'Sparen · {symbol} {text}',
     sectionLabel: 'Sparmodus',
@@ -754,6 +809,20 @@ const de = {
     weekdayFri: 'Fr',
     weekdaySat: 'Sa',
     weekdaySun: 'So',
+    holidayTitle: 'Gesetzliche Feiertage',
+    holidayCnToggle: 'Chinesischen gesetzlichen Feiertagen folgen',
+    holidayHint: 'Gesetzliche Feiertage werden aus dem Mondkalender und Qingming berechnet; verlängerte freie Tage und verschobene Arbeitstage werden online geladen und zwischengespeichert (eingebaut 2025–2027).',
+    holidayAutoUpdate: 'Feiertagsplan automatisch aktualisieren (online)',
+    holidayUpdateUrl: 'Update-Quelle',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json (leer = eingebaute Quellen)',
+    holidaySyncOk: 'Dynamischer Plan: {years} (aktualisiert {at})',
+    holidaySyncNone: 'Dynamischer Plan: noch nicht geladen (eingebaut 2025–2027 + berechnete Tage)',
+    holidaySyncError: 'Aktualisierung des Feiertagsplans fehlgeschlagen: {error}',
+    holidaySyncOff: 'Automatische Aktualisierung aus (eingebaut 2025–2027 + berechnete Tage)',
+    holidaySyncLoading: 'Feiertagsplan wird aktualisiert…',
+    holidayCustom: 'Zusätzliche Feiertage',
+    holidayWorkday: 'Zusätzliche Arbeitstage',
+    holidayDatesPlaceholder: 'JJJJ-MM-TT, eine pro Zeile',
     applyOfficial: 'Offizielle API',
     applyOther: 'Andere API',
     spendH1: 'Verbrauch 1h',
@@ -808,7 +877,9 @@ const fr = {
     removeTitle: 'Supprimer cette fenêtre',
     addWindow: '+ Ajouter une fenêtre',
     save: 'Enregistrer',
+    close: 'Fermer',
     settingsTitle: 'Paramètres de l\u2019économie',
+    generalTitle: 'Général',
     headerTitle: 'save-money : {status} (cliquer pour les paramètres)',
     badgeLabel: 'Économie · {symbol} {text}',
     sectionLabel: 'Économie',
@@ -824,6 +895,20 @@ const fr = {
     weekdayFri: 'Ve',
     weekdaySat: 'Sa',
     weekdaySun: 'Di',
+    holidayTitle: 'Jours fériés légaux',
+    holidayCnToggle: 'Suivre les jours fériés légaux chinois',
+    holidayHint: 'Les jours fériés légaux sont calculés à partir du calendrier lunaire et de Qingming ; les jours de repos prolongés et les jours travaillés reportés sont récupérés en ligne et mis en cache (intégré 2025–2027).',
+    holidayAutoUpdate: 'Mettre à jour le calendrier des jours fériés (en ligne)',
+    holidayUpdateUrl: 'Source de mise à jour',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vide = miroirs intégrés)',
+    holidaySyncOk: 'Calendrier dynamique : {years} (mis à jour {at})',
+    holidaySyncNone: 'Calendrier dynamique : pas encore téléchargé (intégré 2025–2027 + jours calculés)',
+    holidaySyncError: 'Échec de la mise à jour du calendrier : {error}',
+    holidaySyncOff: 'Mise à jour dynamique désactivée (intégré 2025–2027 + jours calculés)',
+    holidaySyncLoading: 'Mise à jour du calendrier dynamique…',
+    holidayCustom: 'Jours fériés supplémentaires',
+    holidayWorkday: 'Jours travaillés supplémentaires',
+    holidayDatesPlaceholder: 'AAAA-MM-JJ, un par ligne',
     applyOfficial: 'API officielle',
     applyOther: 'Autres API',
     spendH1: 'dépensé 1h',
@@ -878,7 +963,9 @@ const es = {
     removeTitle: 'Eliminar esta ventana',
     addWindow: '+ Añadir ventana',
     save: 'Guardar',
+    close: 'Cerrar',
     settingsTitle: 'Ajustes del ahorro',
+    generalTitle: 'General',
     headerTitle: 'save-money: {status} (clic para ajustes)',
     badgeLabel: 'Ahorro · {symbol} {text}',
     sectionLabel: 'Ahorro',
@@ -894,6 +981,20 @@ const es = {
     weekdayFri: 'Vi',
     weekdaySat: 'Sá',
     weekdaySun: 'Do',
+    holidayTitle: 'Días festivos legales',
+    holidayCnToggle: 'Seguir los festivos legales de China',
+    holidayHint: 'Los días festivos legales se calculan con el calendario lunar y Qingming; los días libres ampliados y los días laborables compensados se descargan en línea y se guardan en caché (integrado 2025–2027).',
+    holidayAutoUpdate: 'Actualizar automáticamente el calendario de festivos (en línea)',
+    holidayUpdateUrl: 'Fuente de actualización',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vacío = espejos integrados)',
+    holidaySyncOk: 'Calendario dinámico: {years} (actualizado {at})',
+    holidaySyncNone: 'Calendario dinámico: aún no descargado (integrado 2025–2027 + días calculados)',
+    holidaySyncError: 'Falló la actualización del calendario: {error}',
+    holidaySyncOff: 'Actualización dinámica desactivada (integrado 2025–2027 + días calculados)',
+    holidaySyncLoading: 'Actualizando calendario dinámico…',
+    holidayCustom: 'Festivos adicionales',
+    holidayWorkday: 'Días laborables adicionales',
+    holidayDatesPlaceholder: 'AAAA-MM-DD, uno por línea',
     applyOfficial: 'API oficial',
     applyOther: 'Otras API',
     spendH1: 'gastado 1h',
@@ -948,7 +1049,9 @@ const it = {
     removeTitle: 'Rimuovi questa finestra',
     addWindow: '+ Aggiungi finestra',
     save: 'Salva',
+    close: 'Chiudi',
     settingsTitle: 'Impostazioni risparmio',
+    generalTitle: 'Generale',
     headerTitle: 'save-money: {status} (clic per impostazioni)',
     badgeLabel: 'Risparmio · {symbol} {text}',
     sectionLabel: 'Risparmio',
@@ -964,6 +1067,20 @@ const it = {
     weekdayFri: 'Ve',
     weekdaySat: 'Sa',
     weekdaySun: 'Do',
+    holidayTitle: 'Festività legali',
+    holidayCnToggle: 'Segui le festività legali cinesi',
+    holidayHint: 'Le festività legali sono calcolate dal calendario lunare e da Qingming; i giorni liberi estesi e i giorni lavorativi recuperati vengono scaricati online e memorizzati (integrato 2025–2027).',
+    holidayAutoUpdate: 'Aggiorna automaticamente il calendario festivo (online)',
+    holidayUpdateUrl: 'Sorgente di aggiornamento',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vuoto = mirror integrati)',
+    holidaySyncOk: 'Calendario dinamico: {years} (aggiornato {at})',
+    holidaySyncNone: 'Calendario dinamico: non ancora scaricato (integrato 2025–2027 + giorni calcolati)',
+    holidaySyncError: 'Aggiornamento del calendario non riuscito: {error}',
+    holidaySyncOff: 'Aggiornamento dinamico disattivato (integrato 2025–2027 + giorni calcolati)',
+    holidaySyncLoading: 'Aggiornamento del calendario dinamico…',
+    holidayCustom: 'Festività aggiuntive',
+    holidayWorkday: 'Giorni lavorativi aggiuntivi',
+    holidayDatesPlaceholder: 'AAAA-MM-GG, uno per riga',
     applyOfficial: 'API ufficiale',
     applyOther: 'Altre API',
     spendH1: 'speso 1h',
@@ -1018,7 +1135,9 @@ const pt = {
     removeTitle: 'Remover esta janela',
     addWindow: '+ Adicionar janela',
     save: 'Salvar',
+    close: 'Fechar',
     settingsTitle: 'Configurações da economia',
+    generalTitle: 'Geral',
     headerTitle: 'save-money: {status} (clique para configurações)',
     badgeLabel: 'Economia · {symbol} {text}',
     sectionLabel: 'Economia',
@@ -1034,6 +1153,20 @@ const pt = {
     weekdayFri: 'Sex',
     weekdaySat: 'Sáb',
     weekdaySun: 'Dom',
+    holidayTitle: 'Feriados legais',
+    holidayCnToggle: 'Seguir feriados legais da China',
+    holidayHint: 'Os feriados legais são calculados pelo calendário lunar e Qingming; os dias livres estendidos e os dias úteis compensados são obtidos online e armazenados em cache (integrado 2025–2027).',
+    holidayAutoUpdate: 'Atualizar automaticamente o calendário de feriados (online)',
+    holidayUpdateUrl: 'Fonte de atualização',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vazio = espelhos integrados)',
+    holidaySyncOk: 'Calendário dinâmico: {years} (atualizado {at})',
+    holidaySyncNone: 'Calendário dinâmico: ainda não baixado (integrado 2025–2027 + dias calculados)',
+    holidaySyncError: 'Falha ao atualizar o calendário: {error}',
+    holidaySyncOff: 'Atualização dinâmica desativada (integrado 2025–2027 + dias calculados)',
+    holidaySyncLoading: 'Atualizando calendário dinâmico…',
+    holidayCustom: 'Feriados extras',
+    holidayWorkday: 'Dias úteis extras',
+    holidayDatesPlaceholder: 'AAAA-MM-DD, um por linha',
     applyOfficial: 'API oficial',
     applyOther: 'Outras APIs',
     spendH1: 'gasto 1h',
@@ -1088,7 +1221,9 @@ const ja = {
     removeTitle: 'このウィンドウを削除',
     addWindow: '+ ウィンドウを追加',
     save: '保存',
+    close: '閉じる',
     settingsTitle: '節約プラグイン設定',
+    generalTitle: '一般',
     headerTitle: 'save-money：{status}（クリックで設定）',
     badgeLabel: '節約 · {symbol} {text}',
     sectionLabel: '節約プラグイン',
@@ -1104,6 +1239,20 @@ const ja = {
     weekdayFri: '金',
     weekdaySat: '土',
     weekdaySun: '日',
+    holidayTitle: '法定休日',
+    holidayCnToggle: '中国の法定休日・振替出勤に従う',
+    holidayHint: '法定休日は旧暦と清明の計算で求め、連休・振替出勤日はオンラインで更新してキャッシュします（内蔵 2025–2027）。',
+    holidayAutoUpdate: '休日日程を自動更新（オンライン）',
+    holidayUpdateUrl: '更新元',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json（空欄で内蔵ソース）',
+    holidaySyncOk: '動的カレンダー：{years}（{at} 更新）',
+    holidaySyncNone: '動的カレンダー：未取得（内蔵 2025–2027 と計算結果を使用）',
+    holidaySyncError: '動的カレンダーの更新に失敗：{error}',
+    holidaySyncOff: '動的更新はオフ（内蔵 2025–2027 と計算結果を使用）',
+    holidaySyncLoading: '動的カレンダーを更新中…',
+    holidayCustom: '追加の休日',
+    holidayWorkday: '追加の出勤日',
+    holidayDatesPlaceholder: 'YYYY-MM-DD（1行に1つ）',
     applyOfficial: '公式 API',
     applyOther: 'その他 API',
     spendH1: '1h 消費',
@@ -1158,7 +1307,9 @@ const ko = {
     removeTitle: '이 창 삭제',
     addWindow: '+ 창 추가',
     save: '저장',
+    close: '닫기',
     settingsTitle: '절약 플러그인 설정',
+    generalTitle: '일반',
     headerTitle: 'save-money: {status}(클릭하여 설정)',
     badgeLabel: '절약 · {symbol} {text}',
     sectionLabel: '절약 플러그인',
@@ -1174,6 +1325,20 @@ const ko = {
     weekdayFri: '금',
     weekdaySat: '토',
     weekdaySun: '일',
+    holidayTitle: '법정 공휴일',
+    holidayCnToggle: '중국 법정 공휴일·조정 근무일 따르기',
+    holidayHint: '법정 공휴일은 음력과 청명 절기로 계산하고, 연휴·조정 근무일은 온라인으로 갱신해 캐시합니다(내장 2025–2027).',
+    holidayAutoUpdate: '공휴일 일정 자동 업데이트(온라인)',
+    holidayUpdateUrl: '업데이트 소스',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json (비우면 내장 소스)',
+    holidaySyncOk: '동적 달력: {years}({at} 갱신)',
+    holidaySyncNone: '동적 달력: 아직 다운로드 없음(내장 2025–2027 + 계산일 사용)',
+    holidaySyncError: '동적 달력 업데이트 실패: {error}',
+    holidaySyncOff: '동적 업데이트 꺼짐(내장 2025–2027 + 계산일 사용)',
+    holidaySyncLoading: '동적 달력 업데이트 중…',
+    holidayCustom: '추가 공휴일',
+    holidayWorkday: '추가 근무일',
+    holidayDatesPlaceholder: 'YYYY-MM-DD, 한 줄에 하나',
     applyOfficial: '공식 API',
     applyOther: '기타 API',
     spendH1: '1h 소비',
@@ -1228,7 +1393,9 @@ const zhTW = {
     removeTitle: '刪除該組',
     addWindow: '+ 新增視窗',
     save: '儲存',
+    close: '關閉',
     settingsTitle: '省錢外掛設定',
+    generalTitle: '常規',
     headerTitle: 'save-money：{status}（點擊進入設定）',
     badgeLabel: '省錢 · {symbol} {text}',
     sectionLabel: '省錢外掛',
@@ -1244,6 +1411,20 @@ const zhTW = {
     weekdayFri: '五',
     weekdaySat: '六',
     weekdaySun: '日',
+    holidayTitle: '法定節假日',
+    holidayCnToggle: '依中國法定節假日與調休',
+    holidayHint: '法定節假日按農曆與清明節氣計算；放假調休與補班日聯網更新並快取（內建 2025–2027）。',
+    holidayAutoUpdate: '自動更新節假日安排（聯網）',
+    holidayUpdateUrl: '更新來源',
+    holidayUpdateUrlPlaceholder: 'https://…/{year}.json（留空用內建來源）',
+    holidaySyncOk: '動態日曆：{years}（更新於 {at}）',
+    holidaySyncNone: '動態日曆：尚未下載（使用內建 2025–2027 與計算結果）',
+    holidaySyncError: '動態日曆更新失敗：{error}',
+    holidaySyncOff: '動態日曆更新已關閉（使用內建 2025–2027 與計算結果）',
+    holidaySyncLoading: '正在更新動態日曆…',
+    holidayCustom: '額外節假日',
+    holidayWorkday: '額外調休上班日',
+    holidayDatesPlaceholder: 'YYYY-MM-DD，每行一個',
     applyOfficial: '官方 API',
     applyOther: '其他 API',
     spendH1: '近1小時消費',
@@ -1449,10 +1630,21 @@ function createSettingsView(deps) {
         // Global weekday switch (v1.4.4): which days saving applies to. Default
         // Mon–Fri — weekends are off-peak all day under the 2026-08-23 pricing.
         const [days, setDays] = React.useState((Array.isArray(cfg.activeDays) ? [...cfg.activeDays] : [1, 2, 3, 4, 5]));
+        // Statutory holidays: built-in China calendar + custom date lists.
+        const [holidayCal, setHolidayCal] = React.useState(cfg.holidayCalendar === 'none' ? 'none' : 'CN');
+        const [customHolidaysText, setCustomHolidaysText] = React.useState(Array.isArray(cfg.customHolidays) ? cfg.customHolidays.join('\n') : '');
+        const [customWorkdaysText, setCustomWorkdaysText] = React.useState(Array.isArray(cfg.customWorkdays) ? cfg.customWorkdays.join('\n') : '');
+        const [autoUpdate, setAutoUpdate] = React.useState(cfg.holidayAutoUpdate !== false);
+        const [holidayUrl, setHolidayUrl] = React.useState(typeof cfg.holidayUpdateUrl === 'string' ? cfg.holidayUpdateUrl : '');
         const prevWinKey = React.useRef('');
         const prevTz = React.useRef(null);
         const prevLang = React.useRef(null);
         const prevDays = React.useRef('');
+        const prevHolidayCal = React.useRef(null);
+        const prevCustomHolidays = React.useRef('');
+        const prevCustomWorkdays = React.useRef('');
+        const prevAutoUpdate = React.useRef(null);
+        const prevHolidayUrl = React.useRef(null);
         React.useEffect(() => {
             // Sync only when the config actually changed (the 30s poll must not
             // interrupt in-progress edits)
@@ -1472,6 +1664,33 @@ function createSettingsView(deps) {
                 if (Array.isArray(cfg.activeDays))
                     setDays([...cfg.activeDays]);
             }
+            const cal = cfg.holidayCalendar === 'none' ? 'none' : 'CN';
+            if (cal !== prevHolidayCal.current) {
+                prevHolidayCal.current = cal;
+                setHolidayCal(cal);
+            }
+            const chKey = JSON.stringify(cfg.customHolidays || []);
+            if (chKey !== prevCustomHolidays.current) {
+                prevCustomHolidays.current = chKey;
+                if (Array.isArray(cfg.customHolidays))
+                    setCustomHolidaysText(cfg.customHolidays.join('\n'));
+            }
+            const cwKey = JSON.stringify(cfg.customWorkdays || []);
+            if (cwKey !== prevCustomWorkdays.current) {
+                prevCustomWorkdays.current = cwKey;
+                if (Array.isArray(cfg.customWorkdays))
+                    setCustomWorkdaysText(cfg.customWorkdays.join('\n'));
+            }
+            const au = cfg.holidayAutoUpdate !== false;
+            if (au !== prevAutoUpdate.current) {
+                prevAutoUpdate.current = au;
+                setAutoUpdate(au);
+            }
+            const hu = typeof cfg.holidayUpdateUrl === 'string' ? cfg.holidayUpdateUrl : '';
+            if (hu !== prevHolidayUrl.current) {
+                prevHolidayUrl.current = hu;
+                setHolidayUrl(hu);
+            }
             const ws = cfg.windows || [];
             const key = JSON.stringify(ws);
             if (key !== prevWinKey.current) {
@@ -1484,61 +1703,129 @@ function createSettingsView(deps) {
                     : DEFAULT_WINS.map((w) => ({ ...w })));
             }
         }, [st]);
-        const row = (label, children) => React.createElement('div', { style: { margin: '8px 0', display: 'flex', alignItems: 'center', gap: '8px' } }, React.createElement('span', { style: { minWidth: '80px', fontSize: '13px' } }, label), children);
-        const input = (value, setter, width) => React.createElement('input', {
-            value, onChange: (e) => setter(e.target.value),
-            style: {
-                width: width || '72px', padding: '3px 6px', fontSize: '13px',
-                background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
-                border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px',
-            },
+        // ---- shared styles / layout helpers ----
+        const cardStyle = {
+            margin: '0 0 10px', padding: '12px',
+            border: '0.5px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))',
+            borderRadius: 'var(--dsw-radius-lg, 10px)',
+            background: 'var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-layer-2))',
+            color: 'var(--dsw-alias-label-primary)',
+        };
+        const controlStyle = (width) => ({
+            width: width || '100%', boxSizing: 'border-box', padding: '6px 8px', fontSize: '12px',
+            lineHeight: '16px', fontFamily: 'inherit',
+            background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
+            border: '1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))',
+            borderRadius: '6px', outline: 'none',
+        });
+        const focusRing = {
+            onFocus: (e) => { e.currentTarget.style.borderColor = 'var(--dsw-alias-brand-primary)'; },
+            onBlur: (e) => { e.currentTarget.style.borderColor = 'var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))'; },
+        };
+        const section = (title, ...children) => React.createElement('section', { style: cardStyle }, title
+            ? React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '6px' } }, React.createElement('span', { style: { fontSize: '12.5px', fontWeight: 650, lineHeight: '18px', letterSpacing: '0.01em' } }, title))
+            : null, ...children);
+        const hint = (text, margin) => React.createElement('div', {
+            style: { margin: margin || '2px 0 6px', fontSize: '11.5px', lineHeight: '1.55', color: 'var(--dsw-alias-label-secondary)', wordBreak: 'break-word' },
+        }, text);
+        const field = (label, children) => React.createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px', margin: '8px 0' } }, React.createElement('span', { style: { fontSize: '12px', fontWeight: 500, color: 'var(--dsw-alias-label-secondary)', lineHeight: '16px' } }, label), children);
+        const input = (value, setter, width, placeholder) => React.createElement('input', {
+            value, ...(placeholder ? { placeholder } : {}), spellCheck: false,
+            onChange: (e) => setter(e.target.value),
+            ...focusRing,
+            style: controlStyle(width),
         });
         const btn = (text, fn, primary) => DSHButton
             ? React.createElement(DSHButton, {
-                variant: 'outline',
+                variant: primary ? 'primary' : 'outline',
                 size: 'sm',
                 onClick: fn,
             }, text)
             : React.createElement('button', {
                 onClick: fn,
                 style: {
-                    padding: '6px 14px', cursor: 'pointer', fontSize: '13px',
+                    padding: '6px 12px', cursor: 'pointer', fontSize: '12.5px', fontWeight: 500,
                     background: primary ? 'var(--dsw-alias-button-primary-fill)' : 'var(--dsw-alias-bg-layer-2)',
                     color: primary ? 'var(--dsw-alias-label-primary-foreground)' : 'var(--dsw-alias-label-primary)',
-                    border: primary ? 'none' : '1px solid var(--dsw-alias-border-l1)',
-                    borderRadius: '6px',
+                    border: primary ? 'none' : '1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))',
+                    borderRadius: '8px',
                 },
             }, text);
-        // One compact switch: label + checkbox in a row (used for the enable /
-        // balance-display switches that now share one line).
-        const switchRow = (label, checked, onChange) => React.createElement('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', lineHeight: '16px' } }, React.createElement('span', { style: { fontSize: '13px' } }, label), React.createElement('input', {
-            type: 'checkbox', checked,
-            onChange: (e) => onChange(e.target.checked),
-            style: { margin: 0, boxSizing: 'border-box', verticalAlign: 'middle', flexShrink: 0, accentColor: 'var(--dsw-alias-brand-primary)', width: 14, height: 14, cursor: 'pointer' },
+        // Official-style capsule switch: aria-checked drives the visuals.
+        const toggle = (checked, onChange, label) => React.createElement('button', {
+            type: 'button', role: 'switch', 'aria-checked': checked, 'aria-label': label,
+            onClick: () => onChange(!checked),
+            style: {
+                boxSizing: 'border-box', position: 'relative', flex: '0 0 auto',
+                width: '36px', height: '20px', padding: '2px', border: '0', borderRadius: '999px',
+                background: checked ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l3, var(--dsw-alias-border-l1))',
+                cursor: 'pointer', transition: 'background 120ms ease',
+            },
+        }, React.createElement('span', {
+            style: {
+                display: 'block', width: '16px', height: '16px', borderRadius: '50%',
+                background: checked ? 'var(--dsw-alias-label-primary-foreground)' : 'var(--dsw-alias-switch-thumb, #fff)',
+                transform: checked ? 'translateX(16px)' : 'translateX(0)', transition: 'transform 120ms ease',
+            },
         }));
+        const toggleRow = (label, checked, onChange) => React.createElement('div', {
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', padding: '5px 0' },
+        }, React.createElement('span', { style: { fontSize: '13px', lineHeight: '18px' } }, label), toggle(checked, onChange, label));
         // One model-tier group row: group label + one checkbox per tier
-        // (flash / pro / vision) side by side. The tier checkboxes are wrapped in
-        // a nowrap unit so they always stay on one line together.
-        const tierRow = (label, prefix) => React.createElement('div', { style: { margin: '4px 0', display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' } }, React.createElement('span', { style: { minWidth: '110px', fontSize: '13px' } }, label), React.createElement('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '10px', whiteSpace: 'nowrap' } }, tierCheck(prefix + '-flash', 'flash'), tierCheck(prefix + '-pro', 'pro'), tierCheck(prefix + '-vision', 'vision')));
-        const tierCheck = (key, label) => React.createElement('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '4px', lineHeight: '15px' } }, React.createElement('span', { style: { fontSize: '12px' } }, label), React.createElement('input', {
-            type: 'checkbox', checked: !!(cfg.modelApply && cfg.modelApply[key] === true),
-            onChange: (e) => void doConfigure({ modelApply: { ...cfg.modelApply, [key]: e.target.checked } }),
-            style: { margin: 0, boxSizing: 'border-box', verticalAlign: 'middle', flexShrink: 0, accentColor: 'var(--dsw-alias-brand-primary)', width: 14, height: 14, cursor: 'pointer' },
-        }));
-        // One weekday toggle (ISO 1-7) for the global weekday switch row.
+        // (flash / pro / vision) side by side, rendered as selectable chips.
+        const tierRow = (label, prefix) => React.createElement('div', { style: { margin: '5px 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' } }, React.createElement('span', { style: { fontSize: '12.5px', lineHeight: '18px' } }, label), React.createElement('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } }, tierCheck(prefix + '-flash', 'flash'), tierCheck(prefix + '-pro', 'pro'), tierCheck(prefix + '-vision', 'vision')));
+        const tierCheck = (key, label) => {
+            const checked = !!(cfg.modelApply && cfg.modelApply[key] === true);
+            return React.createElement('button', {
+                type: 'button', role: 'checkbox', 'aria-checked': checked,
+                onClick: () => void doConfigure({ modelApply: { ...cfg.modelApply, [key]: !checked } }),
+                style: {
+                    display: 'inline-flex', alignItems: 'center', padding: '3px 10px',
+                    borderRadius: '999px', cursor: 'pointer', fontSize: '12px', lineHeight: '16px',
+                    border: '1px solid ' + (checked ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))'),
+                    background: checked ? 'var(--dsw-alias-brand-primary)' : 'transparent',
+                    color: checked ? 'var(--dsw-alias-label-primary-foreground)' : 'var(--dsw-alias-label-secondary)',
+                    transition: 'background 120ms ease, border-color 120ms ease',
+                },
+            }, label);
+        };
+        // One weekday toggle (ISO 1-7) rendered as a pill button.
         const weekdayCheck = (d) => {
             const label = d === 1 ? t('weekdayMon') : d === 2 ? t('weekdayTue') : d === 3 ? t('weekdayWed')
                 : d === 4 ? t('weekdayThu') : d === 5 ? t('weekdayFri') : d === 6 ? t('weekdaySat') : t('weekdaySun');
-            return React.createElement('span', { key: d, style: { display: 'inline-flex', alignItems: 'center', gap: '3px', lineHeight: '15px' } }, React.createElement('span', { style: { fontSize: '12px' } }, label), React.createElement('input', {
-                type: 'checkbox', checked: days.includes(d),
-                onChange: (e) => setDays(e.target.checked ? [...days, d] : days.filter((x) => x !== d)),
-                style: { margin: 0, boxSizing: 'border-box', verticalAlign: 'middle', flexShrink: 0, accentColor: 'var(--dsw-alias-brand-primary)', width: 14, height: 14, cursor: 'pointer' },
-            }));
+            const active = days.includes(d);
+            return React.createElement('button', {
+                key: d, type: 'button', 'aria-pressed': active,
+                onClick: () => setDays(active ? days.filter((x) => x !== d) : [...days, d]),
+                style: {
+                    minWidth: 0, padding: '5px 0', cursor: 'pointer', fontSize: '12px', fontWeight: 500,
+                    borderRadius: '8px',
+                    border: '1px solid ' + (active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))'),
+                    background: active ? 'var(--dsw-alias-brand-primary)' : 'transparent',
+                    color: active ? 'var(--dsw-alias-label-primary-foreground)' : 'var(--dsw-alias-label-secondary)',
+                    transition: 'background 120ms ease, border-color 120ms ease',
+                },
+            }, label);
         };
         // Window add/remove/edit
         const setWin = (i, key, val) => setWins(wins.map((w, j) => (j === i ? { ...w, [key]: val } : w)));
         const addWin = () => setWins([...wins, { pauseAt: '08:58', resumeAt: '12:02' }]);
         const delWin = (i) => setWins(wins.filter((_, j) => j !== i));
+        const splitDates = (text) => String(text || '')
+            .split(/[\s,，、;；]+/).map((s) => s.trim()).filter((s) => s !== '');
+        const dateArea = (value, setter) => React.createElement('textarea', {
+            value,
+            rows: 2,
+            placeholder: t('holidayDatesPlaceholder'),
+            spellCheck: false,
+            onChange: (e) => setter(e.target.value),
+            ...focusRing,
+            style: {
+                ...controlStyle('100%'),
+                minHeight: '52px', resize: 'vertical', lineHeight: '1.5',
+                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+            },
+        });
         // One-click apply = dedupe-append (does NOT auto-enable; the user checks
         // the Enable box themselves). The DeepSeek preset windows carry a 2-minute
         // boundary margin — pause 2 min early, resume 2 min late
@@ -1592,29 +1879,42 @@ function createSettingsView(deps) {
                 ...(w.timezone !== undefined ? { timezone: w.timezone } : { timezone: tz }),
             }))
                 .filter((w) => w.pauseAt !== '' && w.resumeAt !== '');
-            void doConfigure({ windows: clean, activeDays: [...days] });
+            void doConfigure({
+                windows: clean,
+                activeDays: [...days],
+                holidayCalendar: holidayCal,
+                customHolidays: splitDates(customHolidaysText),
+                customWorkdays: splitDates(customWorkdaysText),
+                holidayAutoUpdate: autoUpdate,
+                holidayUpdateUrl: holidayUrl.trim(),
+            });
             setMsg(t('savedMsg', { n: clean.length }));
         };
         const b = badgeInfo(st);
-        return React.createElement('div', { style: { padding: '12px' } },
-        // Top: status text + end-this-window button (kept near the top; shown
-        // only when a window is active — WARN or PAUSED)
-        React.createElement('div', { style: { margin: '0 0 10px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }, React.createElement('span', { style: { fontSize: '13px', fontWeight: 600, color: b.color } }, t('statusPrefix') + b.text + (st.state === 'PAUSED' && st.window ? t('windowSuffix', { a: st.window.pauseAt, b: st.window.resumeAt }) : '')), (st.state === 'WARN' || st.state === 'PAUSED')
+        const hs = st.holidaySync || {};
+        const holidaySyncText = hs.status === 'off'
+            ? t('holidaySyncOff')
+            : hs.status === 'loading'
+                ? t('holidaySyncLoading')
+                : hs.status === 'error'
+                    ? t('holidaySyncError', { error: String(hs.error || '') })
+                    : Array.isArray(hs.years) && hs.years.length > 0
+                        ? t('holidaySyncOk', { years: hs.years.join(', '), at: hs.updatedAt ? String(hs.updatedAt).slice(0, 10) : '?' })
+                        : t('holidaySyncNone');
+        const syncColor = hs.status === 'error'
+            ? 'var(--dsw-alias-state-error-primary)'
+            : hs.status === 'ok'
+                ? 'var(--dsw-alias-state-success-primary)'
+                : 'var(--dsw-alias-label-secondary)';
+        return React.createElement('div', { style: { padding: '12px 14px 14px', display: 'flex', flexDirection: 'column' } },
+        // Top status summary card
+        React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', margin: '0 0 10px', padding: '10px 12px', borderRadius: '10px', border: '0.5px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))', background: 'var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-layer-2))' } }, React.createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flexWrap: 'wrap' } }, React.createElement('span', { style: { width: '8px', height: '8px', borderRadius: '50%', background: b.color, flexShrink: 0 } }), React.createElement('span', { style: { fontSize: '13px', fontWeight: 650, lineHeight: '18px', color: b.color } }, t('statusPrefix') + b.text + (st.state === 'PAUSED' && st.window ? t('windowSuffix', { a: st.window.pauseAt, b: st.window.resumeAt }) : ''))), (st.state === 'WARN' || st.state === 'PAUSED')
             ? btn(t('endThisWindow'), () => void doEndWindow(), st.state === 'PAUSED')
-            : null, st.state === 'PAUSED' ? React.createElement('div', { style: { margin: '6px 0', fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)' } }, t('pausedNote')) : null),
-        // Green status line while "end this save mode" is in effect for the
-        // current window (in-memory, one-shot): tells the user what happened
-        // and how to reset it.
-        st.endWindowUntil ? React.createElement('div', { style: { margin: '6px 0 10px', fontSize: '12px', color: 'var(--dsw-alias-state-success-primary)', fontWeight: 600 } }, t('endWindowActive', { a: st.window ? st.window.pauseAt : '', b: st.window ? st.window.resumeAt : '', c: st.window ? st.window.resumeAt : '' })) : null, msg ? React.createElement('div', { style: { margin: '8px 0', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, msg) : null, st.saveError ? React.createElement('div', { role: 'alert', style: { margin: '8px 0', fontSize: '12px', color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, t('saveFailed') + String(st.saveError)) : null,
-        // Enable + balance display share one row (two compact switches).
-        React.createElement('div', { style: { margin: '8px 0', display: 'flex', alignItems: 'center', gap: '18px', flexWrap: 'wrap' } }, switchRow(t('enable'), !!st.enabled, (v) => void doConfigure({ enabled: v })), switchRow(t('showBalance'), !!cfg.showBalance, (v) => void doConfigure({ showBalance: v }))),
-        // Model tiers: checked = this tier pauses inside windows; unchecked =
-        // exempt. Two rows — official / other — each with flash + pro + vision
-        // checkboxes side by side. Default is the official tiers only; after the
-        // user edits, the persisted choice is respected.
-        // Unrecognized/unsupported models are always exempt.
-        React.createElement('div', { style: { margin: '10px 0 2px', fontSize: '13px', fontWeight: 600 } }, t('modelApplyTitle')), tierRow(t('applyOfficial'), 'official'), tierRow(t('applyOther'), 'other'), React.createElement('div', { style: { margin: '0 0 8px', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)' } }, t('modelApplyHint')), row(t('timezone'), React.createElement('select', {
+            : null), st.state === 'PAUSED' ? React.createElement('div', { style: { margin: '-4px 0 10px', fontSize: '12px', lineHeight: '1.5', color: 'var(--dsw-alias-state-error-primary)' } }, t('pausedNote')) : null, st.endWindowUntil ? React.createElement('div', { style: { margin: '0 0 10px', fontSize: '12px', lineHeight: '1.5', color: 'var(--dsw-alias-state-success-primary)', fontWeight: 600 } }, t('endWindowActive', { a: st.window ? st.window.pauseAt : '', b: st.window ? st.window.resumeAt : '', c: st.window ? st.window.resumeAt : '' })) : null, msg ? React.createElement('div', { style: { margin: '0 0 8px', fontSize: '12px', lineHeight: '1.5', color: 'var(--dsw-alias-label-secondary)' } }, msg) : null, st.saveError ? React.createElement('div', { role: 'alert', style: { margin: '0 0 10px', padding: '8px 10px', fontSize: '12px', lineHeight: '1.5', borderRadius: '8px', border: '1px solid var(--dsw-alias-state-error-primary)', color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, t('saveFailed') + String(st.saveError)) : null,
+        // General: enable / balance switches + timezone + language
+        section(t('generalTitle'), toggleRow(t('enable'), !!st.enabled, (v) => void doConfigure({ enabled: v })), toggleRow(t('showBalance'), !!cfg.showBalance, (v) => void doConfigure({ showBalance: v })), field(t('timezone'), React.createElement('select', {
             value: tz,
+            ...focusRing,
             onChange: (e) => {
                 const v = e.target.value;
                 if (!v || v === tz)
@@ -1634,49 +1934,39 @@ function createSettingsView(deps) {
                     };
                 }));
             },
-            style: {
-                padding: '3px 6px', fontSize: '13px', maxWidth: '240px',
-                background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
-                border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px',
-            },
-        },
-        // Current timezone first, then the full IANA list sorted by offset
-        // (offset computed with today's rules, so DST zones move correctly).
-        [tz].concat(ALL_TIMEZONES.filter((x) => x.name !== tz).map((x) => x.name))
+            style: controlStyle('100%'),
+        }, [tz].concat(ALL_TIMEZONES.filter((x) => x.name !== tz).map((x) => x.name))
             .map((n) => {
             const off = TZ_OFF.get(n);
             return React.createElement('option', { key: n, value: n }, n + (off !== undefined && !Number.isNaN(off) ? ' (' + fmtOff(off) + ')' : ''));
-        }))),
-        // Language: auto (follow the browser) by default; manual choices are
-        // persisted into the active profile's patch (configEditor) so it
-        // survives refresh/restart in every plugin form.
-        row(t('language'), React.createElement('select', {
+        }))), field(t('language'), React.createElement('select', {
             value: langSel,
+            ...focusRing,
             onChange: (e) => {
                 const v = e.target.value;
                 setLangSel(v);
                 currentLang = resolveLang(v);
                 void doConfigure({ lang: v });
             },
-            style: {
-                padding: '3px 6px', fontSize: '13px',
-                background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
-                border: '1px solid var(--dsw-alias-border-l1)', borderRadius: '4px',
-            },
-        }, React.createElement('option', { value: 'auto' }, t('langAuto')), React.createElement('option', { value: 'zh' }, t('langZh')), React.createElement('option', { value: 'zh-TW' }, t('langZhTw')), React.createElement('option', { value: 'en' }, t('langEn')), React.createElement('option', { value: 'de' }, t('langDe')), React.createElement('option', { value: 'fr' }, t('langFr')), React.createElement('option', { value: 'es' }, t('langEs')), React.createElement('option', { value: 'it' }, t('langIt')), React.createElement('option', { value: 'pt' }, t('langPt')), React.createElement('option', { value: 'ja' }, t('langJa')), React.createElement('option', { value: 'ko' }, t('langKo')))),
-        // One-click DeepSeek preset button: sits right above the window list
-        // (it is the windows' quick action)
-        React.createElement('div', { style: { margin: '10px 0 4px' } }, btn(t('deepseekPreset'), () => void applyDeepSeekPreset(), true)),
-        // Global weekday switch (v1.4.4): which days saving applies to, right
-        // above the window list. Default Mon–Fri (weekends off-peak all day
-        // under the 2026-08-23 pricing rule). Saved with the windows.
-        React.createElement('div', { style: { margin: '10px 0 2px', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } }, React.createElement('span', { style: { fontSize: '13px', fontWeight: 600 } }, t('weekdayTitle')), [1, 2, 3, 4, 5, 6, 7].map((d) => weekdayCheck(d))), React.createElement('div', { style: { marginTop: '4px', fontSize: '13px', fontWeight: 600 } }, t('windowsTitle', { tz, n: wins.length })), wins.map((w, i) => React.createElement('div', { key: i, style: { margin: '6px 0', display: 'flex', alignItems: 'center', gap: '6px' } }, React.createElement('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)', width: '28px' } }, String(i + 1) + '.'), React.createElement('span', { style: { fontSize: '12px' } }, t('pause')), input(w.pauseAt, (v) => setWin(i, 'pauseAt', v)), React.createElement('span', { style: { fontSize: '12px' } }, t('resume')), input(w.resumeAt, (v) => setWin(i, 'resumeAt', v)), React.createElement('button', {
+            style: controlStyle('100%'),
+        }, React.createElement('option', { value: 'auto' }, t('langAuto')), React.createElement('option', { value: 'zh' }, t('langZh')), React.createElement('option', { value: 'zh-TW' }, t('langZhTw')), React.createElement('option', { value: 'en' }, t('langEn')), React.createElement('option', { value: 'de' }, t('langDe')), React.createElement('option', { value: 'fr' }, t('langFr')), React.createElement('option', { value: 'es' }, t('langEs')), React.createElement('option', { value: 'it' }, t('langIt')), React.createElement('option', { value: 'pt' }, t('langPt')), React.createElement('option', { value: 'ja' }, t('langJa')), React.createElement('option', { value: 'ko' }, t('langKo'))))),
+        // Model tiers: checked = this tier pauses inside windows; unchecked =
+        // exempt. Official / other rows with flash + pro + vision chips.
+        section(t('modelApplyTitle'), tierRow(t('applyOfficial'), 'official'), tierRow(t('applyOther'), 'other'), hint(t('modelApplyHint'), '4px 0 0')),
+        // Global weekday switch (v1.4.4): which days saving applies to.
+        section(t('weekdayTitle'), React.createElement('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(7, minmax(0, 1fr))', gap: '5px', margin: '2px 0 2px' } }, [1, 2, 3, 4, 5, 6, 7].map((d) => weekdayCheck(d)))),
+        // Statutory holidays: computed dates + dynamically fetched official
+        // schedule, cached and trimmed to the latest two years.
+        section(t('holidayTitle'), toggleRow(t('holidayCnToggle'), holidayCal === 'CN', (v) => setHolidayCal(v ? 'CN' : 'none')), hint(t('holidayHint'), '0 0 4px'), toggleRow(t('holidayAutoUpdate'), autoUpdate, (v) => setAutoUpdate(v)), React.createElement('div', { style: { display: 'flex', alignItems: 'flex-start', gap: '6px', margin: '0 0 4px', fontSize: '11.5px', lineHeight: '1.55', color: syncColor } }, React.createElement('span', { style: { width: '6px', height: '6px', marginTop: '5px', borderRadius: '50%', background: syncColor, flexShrink: 0 } }), React.createElement('span', { style: { flex: 1, minWidth: 0, wordBreak: 'break-word' } }, holidaySyncText)), field(t('holidayUpdateUrl'), input(holidayUrl, setHolidayUrl, '100%', t('holidayUpdateUrlPlaceholder'))), field(t('holidayCustom'), dateArea(customHolidaysText, setCustomHolidaysText)), field(t('holidayWorkday'), dateArea(customWorkdaysText, setCustomWorkdaysText))),
+        // Pause windows: preset + add buttons above the list.
+        section(t('windowsTitle', { tz, n: wins.length }), React.createElement('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', margin: '2px 0 10px' } }, btn(t('deepseekPreset'), () => void applyDeepSeekPreset(), true), btn(t('addWindow'), () => addWin(), false)), wins.map((w, i) => React.createElement('div', { key: i, style: { margin: '6px 0', padding: '7px 8px', display: 'flex', alignItems: 'center', gap: '8px', borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))', background: 'var(--dsw-alias-bg-layer-2)' } }, React.createElement('span', { style: { width: '20px', height: '20px', flexShrink: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', borderRadius: '50%', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-layer-2))' } }, String(i + 1)), React.createElement('div', { style: { flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } }, React.createElement('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, t('pause')), input(w.pauseAt, (v) => setWin(i, 'pauseAt', v), '72px'), React.createElement('span', { style: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } }, t('resume')), input(w.resumeAt, (v) => setWin(i, 'resumeAt', v), '72px')), React.createElement('button', {
             onClick: () => delWin(i),
-            style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '14px', color: 'var(--dsw-alias-state-error-primary)', padding: '2px 4px' },
+            style: { width: '24px', height: '24px', flexShrink: 0, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '13px', color: 'var(--dsw-alias-state-error-primary)', padding: 0, borderRadius: '6px' },
             title: t('removeTitle'),
-        }, '✕'))), React.createElement('div', { style: { margin: '8px 0' } }, btn(t('addWindow'), () => addWin(), false)),
+            'aria-label': t('removeTitle'),
+        }, '✕')))),
         // Bottom: plugin name + version on the left, unified Save button
-        React.createElement('div', { style: { margin: '10px 0 2px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' } }, React.createElement('span', {
+        React.createElement('div', { style: { margin: '2px 0 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' } }, React.createElement('span', {
             style: {
                 fontSize: '11px', color: 'var(--dsw-alias-label-secondary)',
                 whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
@@ -2007,16 +2297,94 @@ function createHeaderEntry(deps, subs) {
         const st = props.st;
         const actions = props.actions;
         const onRefresh = props.onRefresh || (() => { });
-        const [open, setOpen] = React.useState(false);
-        const [barsOpen, setBarsOpen] = React.useState(false);
+        // One popup at a time: null | 'settings' | 'bars'. The two used to be
+        // independent booleans, so opening one over the other stacked two
+        // panels at the same fixed spot.
+        const [popup, setPopup] = React.useState(null);
+        const [popupPos, setPopupPos] = React.useState({ right: 16, top: 56 });
+        const settingsAnchorRef = React.useRef(null);
+        const balanceAnchorRef = React.useRef(null);
+        const popupRef = React.useRef(null);
         const b = badgeInfo(st);
-        // "Save" + symbol + status text all use the state color
-        const text = React.createElement('span', {
-            onClick: () => setOpen(!open),
+        // Anchor the panel under its own trigger and clamp it inside the viewport
+        // instead of using a hard-coded top/right that can miss or overflow.
+        const computePopupPos = (rect, desiredWidth) => {
+            const vw = typeof window !== 'undefined' && window && typeof window.innerWidth === 'number' ? window.innerWidth : 1024;
+            const vh = typeof window !== 'undefined' && window && typeof window.innerHeight === 'number' ? window.innerHeight : 768;
+            if (!rect || (rect.width === 0 && rect.height === 0)) {
+                return { right: Math.max(8, Math.min(16, vw - desiredWidth - 8)), top: 56 };
+            }
+            const right = Math.max(8, Math.min(Math.max(8, vw - desiredWidth - 8), vw - rect.right));
+            const top = Math.max(8, Math.min(vh - 140, rect.bottom + 8));
+            return { right, top };
+        };
+        const rectFromEvent = (e) => {
+            const candidates = [e && e.currentTarget, e && e.target];
+            for (const el of candidates) {
+                try {
+                    const r = el && typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+                    if (r && (r.width > 0 || r.height > 0))
+                        return r;
+                }
+                catch (err) { /* ignore */ }
+            }
+            return null;
+        };
+        const openSettings = (e) => {
+            if (e && typeof e.stopPropagation === 'function')
+                e.stopPropagation();
+            if (popup === 'settings') {
+                setPopup(null);
+                return;
+            }
+            setPopupPos(computePopupPos(rectFromEvent(e), 380));
+            setPopup('settings');
+            onRefresh();
+        };
+        const closePopup = () => setPopup(null);
+        // Click outside or press Escape to close. Clicks inside the panel and on
+        // either trigger are left to the normal handlers (so toggles still work).
+        React.useEffect(() => {
+            if (!popup)
+                return undefined;
+            const inside = (anchor, target) => !!(anchor && target && typeof anchor.contains === 'function' && anchor.contains(target));
+            const onPointerDown = (ev) => {
+                const target = ev && ev.target;
+                if (inside(popupRef.current, target) || inside(settingsAnchorRef.current, target) || inside(balanceAnchorRef.current, target))
+                    return;
+                setPopup(null);
+            };
+            const onKeyDown = (ev) => { if (ev && ev.key === 'Escape')
+                setPopup(null); };
+            const onResize = () => setPopup(null);
+            if (typeof document !== 'undefined') {
+                document.addEventListener('pointerdown', onPointerDown, true);
+                document.addEventListener('keydown', onKeyDown);
+            }
+            if (typeof window !== 'undefined')
+                window.addEventListener('resize', onResize);
+            return () => {
+                if (typeof document !== 'undefined') {
+                    document.removeEventListener('pointerdown', onPointerDown, true);
+                    document.removeEventListener('keydown', onKeyDown);
+                }
+                if (typeof window !== 'undefined')
+                    window.removeEventListener('resize', onResize);
+            };
+        }, [popup]);
+        // "Save" + symbol + status text all use the state color; rendered as a
+        // real button so it is keyboard reachable with an expanded state.
+        const text = React.createElement('button', {
+            type: 'button',
+            ref: settingsAnchorRef,
+            onClick: openSettings,
+            'aria-haspopup': 'dialog',
+            'aria-expanded': popup === 'settings',
             style: {
                 color: b.color, fontSize: '13px', fontWeight: 700, whiteSpace: 'nowrap',
                 padding: '4px 8px', cursor: 'pointer', borderRadius: '6px',
                 border: '1px solid ' + b.color, marginRight: '8px',
+                background: 'transparent', fontFamily: 'inherit', lineHeight: '1.4',
                 pointerEvents: 'auto',
             },
             title: t('headerTitle', { status: b.text }),
@@ -2047,6 +2415,24 @@ function createHeaderEntry(deps, subs) {
             && st.balance.ok === true
             && (st.balance.provider === null || st.balance.provider === undefined || st.balance.provider === 'deepseek-official'));
         const balanceEl = balVisible ? renderBalanceElement(st.balance, React) : null;
+        // If the balance disappears (provider switch / credential loss), do not
+        // leave a phantom chart popup state behind.
+        React.useEffect(() => {
+            if (popup === 'bars' && !balanceEl)
+                setPopup(null);
+        }, [popup, balVisible]);
+        const openBars = (e) => {
+            if (e && typeof e.stopPropagation === 'function')
+                e.stopPropagation();
+            setBalTip(null);
+            if (popup === 'bars') {
+                setPopup(null);
+                return;
+            }
+            setPopupPos(computePopupPos(rectFromEvent(e), 420));
+            setPopup('bars');
+            onRefresh();
+        };
         const balCard = (() => {
             if (!balTip || !balanceEl)
                 return null;
@@ -2089,37 +2475,38 @@ function createHeaderEntry(deps, subs) {
                 style: i === 0 ? { fontWeight: 700 } : { color: 'var(--dsw-alias-label-secondary)' },
             }, ln)));
         })();
-        const pop = open
+        const popupBaseStyle = {
+            position: 'fixed', right: popupPos.right, top: popupPos.top,
+            // bg-layer-2: pure white in light themes, coordinated dark in dark
+            // themes — follows the theme automatically
+            background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
+            borderRadius: '10px',
+            boxShadow: '0 6px 24px rgba(0,0,0,0.35)', padding: '4px 8px 8px',
+            zIndex: 10000, border: '1px solid var(--dsw-alias-border-l1)',
+            maxHeight: 'min(70vh, calc(100vh - 72px))', overflowY: 'auto', pointerEvents: 'auto',
+        };
+        const popupHeader = (title) => React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 6px 0' } }, React.createElement('span', { style: { fontSize: '13px', fontWeight: 700 } }, title), React.createElement('button', {
+            type: 'button',
+            onClick: closePopup,
+            'aria-label': t('close'),
+            style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '14px', color: 'var(--dsw-alias-label-secondary)', pointerEvents: 'auto' },
+        }, '✕'));
+        const pop = popup === 'settings'
             ? React.createElement('div', {
-                style: {
-                    position: 'fixed', right: '16px', top: '56px', width: '380px',
-                    // bg-layer-2: pure white in light themes, coordinated dark in dark
-                    // themes — follows the theme automatically
-                    background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
-                    borderRadius: '10px',
-                    boxShadow: '0 6px 24px rgba(0,0,0,0.35)', padding: '4px 8px 8px',
-                    zIndex: 10000, border: '1px solid var(--dsw-alias-border-l1)', maxHeight: '70vh', overflowY: 'auto',
-                    pointerEvents: 'auto',
-                },
-            }, React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 6px 0' } }, React.createElement('span', { style: { fontSize: '13px', fontWeight: 700 } }, t('settingsTitle')), React.createElement('button', {
-                onClick: () => setOpen(false),
-                style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '14px', color: 'var(--dsw-alias-label-secondary)', pointerEvents: 'auto' },
-            }, '✕')), React.createElement(SettingsView, { st, ...actions }))
+                ref: popupRef,
+                role: 'dialog',
+                'aria-label': t('settingsTitle'),
+                style: { ...popupBaseStyle, width: 'min(380px, calc(100vw - 24px))' },
+            }, popupHeader(t('settingsTitle')), React.createElement(SettingsView, { st, ...actions }))
             : null;
         // Spend bar-chart popup (click the balance): last 8h per 10 min.
-        const chartPopup = barsOpen && balanceEl
+        const chartPopup = popup === 'bars' && balanceEl
             ? React.createElement('div', {
-                style: {
-                    position: 'fixed', right: '16px', top: '56px', width: '420px',
-                    background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)',
-                    borderRadius: '10px',
-                    boxShadow: '0 6px 24px rgba(0,0,0,0.35)', padding: '4px 8px 8px',
-                    zIndex: 10000, border: '1px solid var(--dsw-alias-border-l1)', pointerEvents: 'auto',
-                },
-            }, React.createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '6px 6px 0' } }, React.createElement('span', { style: { fontSize: '13px', fontWeight: 700 } }, t('barsTitle')), React.createElement('button', {
-                onClick: () => setBarsOpen(false),
-                style: { border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '14px', color: 'var(--dsw-alias-label-secondary)', pointerEvents: 'auto' },
-            }, '✕')), React.createElement(BarChart, {
+                ref: popupRef,
+                role: 'dialog',
+                'aria-label': t('barsTitle'),
+                style: { ...popupBaseStyle, width: 'min(420px, calc(100vw - 24px))' },
+            }, popupHeader(t('barsTitle')), React.createElement(BarChart, {
                 bars: st.balance && st.balance.bars,
                 timezone: st.config && st.config.timezone,
                 symbol: (st.balance && st.balance.balance && st.balance.balance[0])
@@ -2129,22 +2516,22 @@ function createHeaderEntry(deps, subs) {
             : null;
         return React.createElement('div', { style: { display: 'contents' } }, text, balanceEl
             ? React.createElement('div', {
+                ref: balanceAnchorRef,
+                role: 'button',
+                tabIndex: 0,
+                'aria-haspopup': 'dialog',
+                'aria-expanded': popup === 'bars',
+                'aria-label': t('barsTitle'),
                 style: { display: 'contents', cursor: 'pointer' },
                 onMouseEnter: updateBalTip,
                 onMouseMove: updateBalTip,
                 onMouseLeave: () => setBalTip(null),
-                onClick: (e) => {
-                    e.stopPropagation();
-                    setBalTip(null); // clear the hover card so it cannot cover the popup
-                    setBarsOpen((v) => {
-                        const opening = !v;
-                        if (opening) {
-                            // Force one refresh when opening so the chart reflects the
-                            // newest samples (the host 5-min sampler does not push).
-                            onRefresh();
-                        }
-                        return !v;
-                    }); // clicking again closes (toggle)
+                onClick: openBars,
+                onKeyDown: (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        openBars(e);
+                    }
                 },
             }, balanceEl, balCard)
             : null, pop, chartPopup, React.createElement(FloatingBanner, { st, doEndWindow: actions.doEndWindow }));

@@ -27,6 +27,7 @@ DSH（DeepSeek Harness）**省钱插件** —— 自定义"暂停 / 继续"时�
 - **暂停期间不发请求（省钱核心）**：暂停窗口内，AI 不会向模型服务发出任何新请求，**不产生任何费用**；窗口结束 / 停用 / 结束本次窗口后自动恢复继续，对话上下文和进行中的任务都不受影响。**窗口内 AI 不回复（包括新对话）是预期行为**，想立刻恢复就点「结束本次省钱模式」按钮（不经 AI，直接生效）；
 - **按模型档位决定是否省钱**：可以按模型档位选择哪些在窗口内暂停。设置面板用两行紧凑布局——**官方 API**（DeepSeek 官方）与**其他 API**（所有非官方 provider：opencode go/zen、中转、硅基流动等），每行 **flash / pro / vision** 三个开关（vision = `deepseek-v4-flash-vision-exp`），共 6 个开关。勾选 = 暂停（省钱）；不勾选 = **豁免**（窗口内也照常放行）。默认勾选官方三档、其他全豁免；你的改动持久化保存、绝不重置。任何模型名不含 flash/pro/vision 标记的模型（旧名 `chat`/`reasoner`、未知模型等）一律豁免——永远不会阻塞你的请求；
 - **全局周窗口开关**：窗口列表上方一行——一 ☑️ 二 ☑️ 三 ☑️ 四 ☑️ 五 ☑️ 六 ⬜ 日 ⬜。只在勾选的星期执行省钱（默认**周一~周五**——按 2026-08-23 起的新峰谷规则，周末全天低谷价，周六日不暂停）。与每个窗口自带的星期过滤叠加：两者都满足窗口才生效；
+- **法定节假日（计算 + 动态更新）**：法定节日日期（元旦、春节除夕+正月初一至初三、清明、劳动节 5 月 1–2 日、端午农历五月初五、中秋农历八月十五、国庆 10 月 1–3 日）由农历表和清明节气公式按年计算（2025–2099 年），离线也能覆盖内置数据之外的年份；放假调休区间与调休上班日则从官方年度安排动态更新（holiday-cn JSON 镜像，可用 `holidayUpdateUrl` 自定义更新源），缓存到 `~/.dsh/dsh-save-money-holidays.json`（最多只保留最近两年数据，加载/合并时自动裁剪旧年份并回写）；已缓存的年份不会重复抓取：当年数据缺失时立即抓取，次年数据只在每年 12 月下旬（12 月 21–31 日）抓取，失败后间隔 24 小时加最多 6 小时随机抖动重试，每次插件运行内每年最多重试 7 次；启动同步带 0–30 秒随机延迟，每轮 60 秒检查最多抓取一个年份以错开请求——在 `holidayCalendar=CN` 且 `holidayAutoUpdate` 开启时运行；内置 2025–2027 年官方数据作为兜底。优先级：自定义日期 > 动态数据 > 内置数据 > 计算结果。法定节假日当天即使星期已勾选也不暂停（状态原因 `holiday-off`）；调休上班日按工作日处理，覆盖全局星期开关和窗口自带的 `days`。设置页提供「按中国法定节假日与调休」「自动更新节假日安排（联网）」开关、可选的更新源、额外节假日/调休上班日列表和更新状态。配置字段 `holidayCalendar`、`customHolidays`、`customWorkdays`、`holidayAutoUpdate`、`holidayUpdateUrl` 均为 volatile，`save_money_configure` 同样支持；`save_money_status` 新增 `holidaySync`（status、years、updatedAt、source、error）；
 - **结束本次省钱模式（一次性，仅当前窗口）**：横幅与设置浮层上的按钮只结束**当前触发的这一个暂停窗口**——已暂停则立即恢复并放行闸门，即将暂停则取消本次暂停；本窗口一直跳过到其继续时间，随后状态自动清除。**下一个窗口（今天或以后）照常生效**，且**不会改动持久化的「启用」开关**——不用担心忘记重新启用导致以后不再省钱；
 - **界面提醒**：顶部浮动横幅（即将暂停浅黄 / 已暂停浅红，含【结束本次省钱模式】按钮）+ 会话头部**唯一常驻入口**（Session log 旁，"省钱 · 🟢 工作中"彩色状态文字，点击展开设置），颜色随状态实时变化；
 - **时区支持**：IANA 时区下拉，浏览器自动探测、失败回退北京时间（+8）；UTC 等价投影校对（北京 09:00 == UTC 01:00）；
@@ -110,13 +111,13 @@ npm install
 cd plugin
 npm pack                    # 自动执行构建；产出插件包
 
-ls                          # 查看插件打包文件名，比如 dsh-save-money-1.6.0.tgz
+ls                          # 查看插件打包文件名，比如 dsh-save-money-1.7.0.tgz
 
 cd ~/app/deepseek-harness   # 这里改成你的 harness 目录（没有就先 clone，见下方「第 0 步」）
 
 pnpm dsh plugin --profile web remove dsh-save-money   # 如果之前安装过，这一步是卸载；没安装过可以跳过
 
-pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.6.0.tgz   # 文件名按上面 ls 的实际输出
+pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.7.0.tgz   # 文件名按上面 ls 的实际输出
 
 pnpm dsh --profile web      # 启动 DeepSeek Harness，可以看到本插件在右上角了
 ```
@@ -188,7 +189,7 @@ bundle 是一个很小的 `.tgz`，在一台机器上打出来，装到任何机
 cd dsh-save-money
 npm install             # 仅首次克隆需要（typescript 开发依赖）
 cd plugin
-npm pack                # 自动执行 prepare 构建；产出 dsh-save-money-1.6.0.tgz
+npm pack                # 自动执行 prepare 构建；产出 dsh-save-money-1.7.0.tgz
 ```
 
 `plugin/` 目录就是标准 bundle 结构：`package.json` 声明 `dsh.bundle.patch` 与 `dsh.client`，`cordis.patch.yml` 插入插件行，`index.js` 为 Host 模块，`client.js` 为浏览器界面 bundle。
@@ -196,16 +197,16 @@ npm pack                # 自动执行 prepare 构建；产出 dsh-save-money-1.
 **第 2 步——把 tgz 拷到目标机器**（scp / U 盘 / 任意方式；下面命令在打包机上、仓库目录的**上一级**执行，路径按实际调整）：
 
 ```sh
-scp dsh-save-money/plugin/dsh-save-money-1.6.0.tgz pi@<树莓派IP>:~/
+scp dsh-save-money/plugin/dsh-save-money-1.7.0.tgz pi@<树莓派IP>:~/
 ```
 
 **第 3 步——安装进 profile**（在目标机器上执行；首次运行会自动以 `@deepseek-ai/dsh-base` 初始化 profile）：
 
 ```sh
 # 源码运行 DSH（在 deepseek-harness 目录内）：
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
+pnpm dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
 # npx 启动（README「第 0 步-方式 A」）或已全局安装 dsh：任意目录都可执行
-npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
+npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
 ```
 
 > 两种命令效果一样，都是把 tgz 装进 `~/.dsh/profiles/web/node_modules/`。选你启动 DSH 用的那一种即可。
@@ -228,11 +229,11 @@ pnpm dsh --profile web                 # 若已有实例在跑，先 Ctrl+C 停�
 ```sh
 # 在打包机上：
 cd dsh-save-money && git pull && cd plugin && npm pack    # 产出新的 dsh-save-money-<新版本>.tgz
-scp dsh-save-money/plugin/dsh-save-money-1.6.0.tgz pi@<树莓派IP>:~/
+scp dsh-save-money/plugin/dsh-save-money-1.7.0.tgz pi@<树莓派IP>:~/
 
 # 在目标机器上：
 pnpm dsh plugin --profile web remove dsh-save-money
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
+pnpm dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
 pnpm dsh --profile web                # 重启，然后强制刷新浏览器
 ```
 
@@ -287,7 +288,7 @@ DSH 会在约 0.1 秒内自动热替换插件（终端出现 `[hmr]` 日志）�
 
 设置保存在**当前 profile 的 DSH patch** 中——即 `~/.dsh/profiles/<profile>/cordis.patch.yml` 里本插件行的 config（若该行被 home 覆盖层接管，则由 `~/.dsh/cordis.patch.yml` 承载）。DSH base bundle 默认提供可选的 `configEditor` 服务：
 
-- **读取**：Loader 先用插件导出的 schemastery `Config` 校验本插件行的配置并补齐默认值，再把 volatile 引用传给 `apply(ctx, config)`；插件每次操作读取引用的当前值。语义校验（IANA 时区、窗口重叠、星期范围等）仍由配置控制器完成。
+- **读取**：Loader 先用插件导出的 schemastery `Config` 校验本插件行的配置并补齐默认值，再把 volatile 引用传给 `apply(ctx, config)`；插件每次操作读取引用的当前值。语义校验（IANA 时区、窗口重叠、星期范围、节假日日期格式与重复冲突等）仍由配置控制器完成。
 - **写入**：界面会立即反馈每次变更，并把快速连续修改合并成一个 120 毫秒窗口内的批次（后台串行队列），再调用 `ctx.configEditor.edit(entry, ...)` 原子更新当前 profile 的 patch。所有运行时字段都声明了 `.volatile()`，Loader 会把新值提交到运行中插件的稳定引用并触发 `loader/volatile-update`，**不会重挂插件**——定时器、`/save-money/*` 路由以及内存里的暂停/结束窗口状态都会保留。Host 会立即按新配置重新计算请求闸门与目标冻结/解冻状态（禁用时也会解冻）。其他重载原因造成的短暂 404/405/网络失败仍会先退避重试，重试耗尽后才判定保存失败。值未变化时直接跳过保存；校验或保存失败时界面回滚到 Host 状态，并在设置面板显示错误；找不到/多行匹配、编辑器不可用或校验失败都会返回失败，绝不假装已保存。
 - **隔离**：每个 profile 使用自己的 patch 与 `documentPath`，没有共享指针文件；从 profile patch 删除本插件配置行即恢复默认设置。
 - **没有 configEditor 时**：插件仍按行配置/默认值加载运行（`save_money_status` 里 `configEditorAvailable: false`、`configPath: null`），但配置写入会返回 `{ ok: false, error }`。

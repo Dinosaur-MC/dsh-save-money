@@ -54,13 +54,18 @@ test('client: optimistic patch updates config immediately without mutating the o
 
 test('client: mergeConfigPatches coalesces modelApply per tier and reuses the latest value', () => {
   const merged = mergeConfigPatches(
-    { enabled: true, modelApply: { 'official-flash': true, 'other-pro': false }, windows: [{ pauseAt: '08:00', resumeAt: '09:00' }] },
-    { enabled: false, modelApply: { 'other-pro': true }, evil: 1 },
+    { enabled: true, modelApply: { 'official-flash': true, 'other-pro': false }, windows: [{ pauseAt: '08:00', resumeAt: '09:00' }], holidayCalendar: 'CN', customHolidays: ['2026-01-01'] },
+    { enabled: false, modelApply: { 'other-pro': true }, holidayCalendar: 'none', customHolidays: ['2026-10-01'], customWorkdays: ['2026-10-10'], holidayAutoUpdate: false, holidayUpdateUrl: 'https://example.test/{year}.json', evil: 1 },
   )
   assert.equal(merged.enabled, false)
   assert.equal(merged.modelApply['official-flash'], true)
   assert.equal(merged.modelApply['other-pro'], true)
   assert.equal(merged.windows.length, 1)
+  assert.equal(merged.holidayCalendar, 'none')
+  assert.deepEqual(merged.customHolidays, ['2026-10-01'])
+  assert.deepEqual(merged.customWorkdays, ['2026-10-10'])
+  assert.equal(merged.holidayAutoUpdate, false)
+  assert.equal(merged.holidayUpdateUrl, 'https://example.test/{year}.json')
   assert.equal(merged.evil, undefined)
 })
 

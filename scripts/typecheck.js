@@ -37,7 +37,7 @@ const options = {
 const rootNames = []
 // Standalone ESM modules — type-check them as-is (pure logic inlined into the
 // plugin bodies at build time).
-for (const f of ['core', 'balance-history', 'balance-bars', 'balance-host', 'balance-client', 'config', 'schema', 'state']) {
+for (const f of ['core', 'holidays', 'holiday-sync', 'balance-history', 'balance-bars', 'balance-host', 'balance-client', 'config', 'schema', 'state']) {
   rootNames.push(join(root, 'src', f + '.ts'))
 }
 // Host sub-modules (factories wired by host.ts)

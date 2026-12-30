@@ -4,6 +4,14 @@ All notable changes to **dsh-save-money**, described by what you get and how you
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] — 2026-12-30
+
+### Added
+
+- **Statutory holiday support — computed dates + dynamic official schedule**: statutory festival days (New Year's Day, Spring Festival Eve + lunar 1/1–1/3, Qingming, Labour Day May 1–2, Dragon Boat lunar 5/5, Mid-Autumn lunar 8/15, National Day Oct 1–3) are computed from the lunar calendar and the Qingming solar-term formula for any year 2025–2099 (offline coverage beyond the bundled years). The extended days off and adjusted weekend workdays (调休上班日) are fetched from the official annual schedule (holiday-cn JSON mirrors), cached in `~/.dsh/dsh-save-money-holidays.json` (at most the latest two years are kept; older years are trimmed on load/merge and the trimmed cache is rewritten); cached years are never re-fetched — a missing current year is fetched immediately, next year's data is requested only from late December (Dec 21–31), and failed attempts retry every 24 hours plus up to 6 hours of random jitter, at most 7 retries per year (per plugin run), with a random startup delay and at most one year fetched per 60-second check; a built-in official seed for 2025–2027 remains as fallback. Precedence: custom dates > dynamic schedule > built-in seed > computed statutory days. Statutory holidays never pause, even on checked weekdays (`reason: holiday-off`); adjusted workdays count as working days and override the global weekday switch and per-window `days`, including the WARN look-ahead.
+- **Holiday settings + config fields**: settings adds "Follow China statutory holidays" (on by default), "Auto-update holiday schedule (online)" (on by default), an optional update source URL template (`{year}`), custom holiday / working-day date lists (`YYYY-MM-DD`) and the sync status. `holidayCalendar` (`CN`/`none`), `customHolidays`, `customWorkdays`, `holidayAutoUpdate`, `holidayUpdateUrl` are all volatile (hot reload without remount) and accepted by `save_money_configure`; `save_money_status` adds `holidaySync` (status, years, updatedAt, source, error). Validation rejects malformed dates, a date listed in both custom lists, and invalid update URLs.
+- **Header popovers**: the save-money settings popover and the balance spend-chart popover are now mutually exclusive, close on outside click / Escape / window resize, anchor under their trigger and stay inside the viewport, refresh status when opened, and their triggers are keyboard-accessible buttons with expanded state.
+
 ## [1.6.0] — 2026-12-30
 
 ### Changed

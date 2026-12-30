@@ -41,6 +41,17 @@ export interface SaveMoneyConfig {
    * Default Mon–Fri (weekends are off-peak all day under the 2026-08-23
    * pricing rule, so no window pauses on Sat/Sun). */
   activeDays: number[]
+  /** Built-in statutory holiday calendar: 'none' or 'CN'. 'CN' skips China
+   * statutory holidays and treats adjusted workdays as working days. */
+  holidayCalendar: HolidayCalendar
+  /** Extra holiday dates (YYYY-MM-DD): skip saving on these days. */
+  customHolidays: string[]
+  /** Extra adjusted workdays (YYYY-MM-DD): count as working days. */
+  customWorkdays: string[]
+  /** Whether to fetch the yearly official holiday schedule (holiday-cn) and cache it. */
+  holidayAutoUpdate: boolean
+  /** Optional custom URL/template for the yearly schedule JSON ({year} placeholder). Empty = built-in mirrors. */
+  holidayUpdateUrl: string
 }
 
 /** Defaults: official flash/pro/vision apply (paused); other tiers exempt;
@@ -62,6 +73,11 @@ export const CONFIG_DEFAULTS: SaveMoneyConfig = {
     'other-vision': false,
   },
   activeDays: [1, 2, 3, 4, 5],
+  holidayCalendar: 'CN',
+  customHolidays: [],
+  customWorkdays: [],
+  holidayAutoUpdate: true,
+  holidayUpdateUrl: '',
 }
 
 export const LANGS: LangChoice[] = ['auto', 'zh', 'zh-TW', 'en', 'de', 'fr', 'es', 'it', 'pt', 'ja', 'ko']
@@ -81,6 +97,8 @@ export const ALL_WEEKDAYS = [1, 2, 3, 4, 5, 6, 7] as const
 // same-scope core helpers resolve at runtime inside the plugin body.
 import { isValidTz, validateWindows } from './core.js'
 import type { TimeWindow } from './core.js'
+import { isValidDateKey, normalizeDateList } from './holidays.js'
+import type { HolidayCalendar } from './holidays.js'
 
 declare const console: any
 declare const process: any
@@ -102,6 +120,8 @@ export function cloneDefaults(): SaveMoneyConfig {
     windows: [],
     modelApply: { ...CONFIG_DEFAULTS.modelApply },
     activeDays: [...CONFIG_DEFAULTS.activeDays],
+    customHolidays: [],
+    customWorkdays: [],
   }
 }
 
@@ -144,6 +164,11 @@ export function cloneConfig(c: SaveMoneyConfig): SaveMoneyConfig {
     showBalance: c.showBalance,
     modelApply: { ...c.modelApply },
     activeDays: [...c.activeDays],
+    holidayCalendar: c.holidayCalendar,
+    customHolidays: [...c.customHolidays],
+    customWorkdays: [...c.customWorkdays],
+    holidayAutoUpdate: c.holidayAutoUpdate,
+    holidayUpdateUrl: c.holidayUpdateUrl,
     windows: c.windows.map((w) => ({ ...w, ...(w.days !== undefined ? { days: [...w.days] } : {}) })),
   }
 }
@@ -195,7 +220,23 @@ export function coerceConfig(raw: any): SaveMoneyConfig {
   if (Array.isArray(raw.activeDays)) {
     next.activeDays = raw.activeDays.filter((d: any) => Number.isInteger(d) && d >= 1 && d <= 7)
   }
+  if (raw.holidayCalendar === 'none' || raw.holidayCalendar === 'CN') next.holidayCalendar = raw.holidayCalendar
+  if (Array.isArray(raw.customHolidays)) next.customHolidays = normalizeDateList(raw.customHolidays)
+  if (Array.isArray(raw.customWorkdays)) next.customWorkdays = normalizeDateList(raw.customWorkdays)
+  if (typeof raw.holidayAutoUpdate === 'boolean') next.holidayAutoUpdate = raw.holidayAutoUpdate
+  if (typeof raw.holidayUpdateUrl === 'string' && isHolidayUpdateUrl(raw.holidayUpdateUrl)) {
+    next.holidayUpdateUrl = raw.holidayUpdateUrl.trim()
+  }
   return next
+}
+
+/** A holiday update URL: empty (built-in mirrors) or an http(s) URL template with optional {year}. */
+export function isHolidayUpdateUrl(value: any): boolean {
+  if (typeof value !== 'string') return false
+  const v = value.trim()
+  if (v === '') return true
+  if (v.length > 500 || /\s/.test(v)) return false
+  return /^https?:\/\/\S+$/i.test(v)
 }
 
 export interface ConfigPatchResult {
@@ -214,7 +255,7 @@ export interface ConfigPatchResult {
 export function applyConfigPatch(base: SaveMoneyConfig, patch: any): ConfigPatchResult {
   const p: any = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : {}
   const next: any = cloneConfig(base)
-  for (const key of ['enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart', 'lang', 'showBalance', 'modelApply', 'activeDays'] as const) {
+  for (const key of ['enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart', 'lang', 'showBalance', 'modelApply', 'activeDays', 'holidayCalendar', 'customHolidays', 'customWorkdays', 'holidayAutoUpdate', 'holidayUpdateUrl'] as const) {
     if (p[key] !== undefined) next[key] = p[key]
   }
   if (next.windows === undefined) next.windows = []
@@ -229,6 +270,45 @@ export function applyConfigPatch(base: SaveMoneyConfig, patch: any): ConfigPatch
         !next.activeDays.every((d: any) => Number.isInteger(d) && d >= 1 && d <= 7)) {
       return { ok: false, error: 'activeDays must be an array of 1-7 (may be empty = never pause)' }
     }
+  }
+  if (next.holidayCalendar !== undefined && next.holidayCalendar !== 'none' && next.holidayCalendar !== 'CN') {
+    return { ok: false, error: "holidayCalendar must be 'none' or 'CN'" }
+  }
+  for (const key of ['customHolidays', 'customWorkdays'] as const) {
+    if (next[key] === undefined) continue
+    if (!Array.isArray(next[key])) {
+      return { ok: false, error: key + ' must be an array of YYYY-MM-DD dates' }
+    }
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const item of next[key]) {
+      const value = typeof item === 'string' ? item.trim() : item
+      if (!isValidDateKey(value)) {
+        return { ok: false, error: key + ' must contain valid YYYY-MM-DD dates' }
+      }
+      if (!seen.has(value)) {
+        seen.add(value)
+        list.push(value)
+      }
+    }
+    list.sort()
+    next[key] = list
+  }
+  if (Array.isArray(next.customHolidays) && Array.isArray(next.customWorkdays)) {
+    const workdays = new Set<string>(next.customWorkdays)
+    const conflict = next.customHolidays.find((d: string) => workdays.has(d))
+    if (conflict) {
+      return { ok: false, error: 'date is in both customHolidays and customWorkdays: ' + conflict }
+    }
+  }
+  if (next.holidayAutoUpdate !== undefined && typeof next.holidayAutoUpdate !== 'boolean') {
+    return { ok: false, error: 'holidayAutoUpdate must be a boolean' }
+  }
+  if (next.holidayUpdateUrl !== undefined) {
+    if (!isHolidayUpdateUrl(next.holidayUpdateUrl)) {
+      return { ok: false, error: 'holidayUpdateUrl must be empty or an http(s) URL (optional {year} placeholder)' }
+    }
+    next.holidayUpdateUrl = next.holidayUpdateUrl.trim()
   }
   const v = validateWindows(next.windows, next.timezone)
   if (!v.ok) return { ok: false, error: v.error }

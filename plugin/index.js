@@ -88,9 +88,12 @@ function parseHHMM(s) {
 }
 /** Sunday (0) → 7 so ISO weekday numbering is 1..7. */
 function dowNum(wd) { return wd === 0 ? 7 : wd; }
-/** True when the window is active at the given wall-clock time. */
-function windowMatchesAt(w, wc) {
-    if (w.days && w.days.length && !w.days.includes(dowNum(wc.weekday)))
+/**
+ * True when the window is active at the given wall-clock time. `ignoreDays`
+ * lets a statutory adjusted workday (调休上班日) override the weekly filter.
+ */
+function windowMatchesAt(w, wc, ignoreDays) {
+    if (!ignoreDays && w.days && w.days.length && !w.days.includes(dowNum(wc.weekday)))
         return false;
     const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt);
     if (p === null || r === null || p === r)
@@ -100,16 +103,32 @@ function windowMatchesAt(w, wc) {
         return m >= p && m < r;
     return m >= p || m < r;
 }
-/** Next pause offset (in days and minutes-of-day) for a window, or null. */
-function nextPause(w, tz, wc) {
+/**
+ * Next pause offset (in days and minutes-of-day) for a window, or null.
+ * `dayAllowed` (optional) decides whether a future date may run the window;
+ * the caller uses it for the global weekday switch, holidays and adjusted
+ * workdays. Without it only the window's own `days` filter applies.
+ */
+function nextPause(w, tz, wc, dayAllowed) {
     const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt);
     if (p === null || r === null || p === r)
         return null;
-    for (let off = 0; off <= 8; off++) {
+    for (let off = 0; off <= 60; off++) {
         const d = new Date(Date.UTC(wc.y, wc.mo - 1, wc.d + off));
-        const wd = dowNum(d.getUTCDay());
-        if (w.days && w.days.length && !w.days.includes(wd))
+        const day = {
+            y: d.getUTCFullYear(),
+            mo: d.getUTCMonth() + 1,
+            d: d.getUTCDate(),
+            weekday: d.getUTCDay(),
+            minutes: 0,
+        };
+        if (dayAllowed) {
+            if (!dayAllowed(day))
+                continue;
+        }
+        else if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday))) {
             continue;
+        }
         if (off === 0) {
             if (p > wc.minutes)
                 return { dayOffset: 0, minutes: p };
@@ -241,6 +260,635 @@ function validateWindows(windows, defaultTz) {
         }
     }
     return { ok: true };
+}
+/**
+ * dsh-save-money — Statutory holiday calendar helpers (pure, testable).
+ *
+ * Built-in China (CN) statutory holiday schedule from the State Council
+ * notices for 2025, 2026 and 2027: official days off (holidays) and adjusted
+ * weekend workdays (调休上班日). Users can add custom dates on top; custom
+ * dates override the built-in calendar, and custom holidays take precedence
+ * over custom workdays.
+ *
+ * Inlined into the Host plugin body at build time (scripts/build.js); dist/
+ * holidays.js stays a runnable ESM module for the unit tests. No imports.
+ */
+/** Supported built-in calendar years (State Council notices). */
+const CN_CALENDAR_YEARS = [2025, 2026, 2027];
+/** Official CN days off, inclusive ranges YYYY-MM-DD. */
+const CN_HOLIDAY_SPANS = [
+    // 2025 (国办发明电〔2024〕12号)
+    ['2025-01-01', '2025-01-01', '元旦'],
+    ['2025-01-28', '2025-02-04', '春节'],
+    ['2025-04-04', '2025-04-06', '清明节'],
+    ['2025-05-01', '2025-05-05', '劳动节'],
+    ['2025-05-31', '2025-06-02', '端午节'],
+    ['2025-10-01', '2025-10-08', '国庆节、中秋节'],
+    // 2026 (国办发明电〔2025〕7号)
+    ['2026-01-01', '2026-01-03', '元旦'],
+    ['2026-02-15', '2026-02-23', '春节'],
+    ['2026-04-04', '2026-04-06', '清明节'],
+    ['2026-05-01', '2026-05-05', '劳动节'],
+    ['2026-06-19', '2026-06-21', '端午节'],
+    ['2026-09-25', '2026-09-27', '中秋节'],
+    ['2026-10-01', '2026-10-07', '国庆节'],
+    // 2027 (国办发明电〔2026〕10号)
+    ['2027-01-01', '2027-01-03', '元旦'],
+    ['2027-02-05', '2027-02-13', '春节'],
+    ['2027-04-03', '2027-04-05', '清明节'],
+    ['2027-05-01', '2027-05-05', '劳动节'],
+    ['2027-06-09', '2027-06-09', '端午节'],
+    ['2027-09-15', '2027-09-15', '中秋节'],
+    ['2027-10-01', '2027-10-07', '国庆节'],
+];
+/** Official CN adjusted workdays (weekend days that are working days). */
+const CN_WORKDAY_ENTRIES = [
+    // 2025
+    ['2025-01-26', '春节调休'],
+    ['2025-02-08', '春节调休'],
+    ['2025-04-27', '劳动节调休'],
+    ['2025-09-28', '国庆节、中秋节调休'],
+    ['2025-10-11', '国庆节、中秋节调休'],
+    // 2026
+    ['2026-01-04', '元旦调休'],
+    ['2026-02-14', '春节调休'],
+    ['2026-02-28', '春节调休'],
+    ['2026-05-09', '劳动节调休'],
+    ['2026-09-20', '国庆节调休'],
+    ['2026-10-10', '国庆节调休'],
+    // 2027
+    ['2027-01-31', '春节调休'],
+    ['2027-02-14', '春节调休'],
+    ['2027-05-08', '劳动节调休'],
+    ['2027-09-26', '国庆节调休'],
+    ['2027-10-09', '国庆节调休'],
+];
+function pad2(n) {
+    return String(n).padStart(2, '0');
+}
+/** Format a wall-clock date as YYYY-MM-DD. */
+function dateKey(wc) {
+    return String(wc.y).padStart(4, '0') + '-' + pad2(wc.mo) + '-' + pad2(wc.d);
+}
+/** Strict YYYY-MM-DD real calendar date check. */
+function isValidDateKey(value) {
+    if (typeof value !== 'string')
+        return false;
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+    if (!m)
+        return false;
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    if (y < 1900 || y > 2200)
+        return false;
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+/** Tolerant read: keep valid dates, drop malformed/duplicate entries, sort. */
+function normalizeDateList(raw) {
+    if (!Array.isArray(raw))
+        return [];
+    const set = new Set();
+    for (const item of raw) {
+        const value = typeof item === 'string' ? item.trim() : item;
+        if (isValidDateKey(value))
+            set.add(value);
+    }
+    return [...set].sort();
+}
+function expandSpans(spans) {
+    const out = {};
+    for (const [start, end, name] of spans) {
+        let t = Date.parse(start + 'T00:00:00Z');
+        const last = Date.parse(end + 'T00:00:00Z');
+        while (t <= last) {
+            const d = new Date(t);
+            out[dateKey({ y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, d: d.getUTCDate() })] = name;
+            t += 86400000;
+        }
+    }
+    return out;
+}
+/** Built-in CN statutory holidays: date -> holiday name. */
+const CN_HOLIDAYS = expandSpans(CN_HOLIDAY_SPANS);
+/** Built-in CN adjusted workdays: date -> notice label. */
+const CN_WORKDAYS = (() => {
+    const out = {};
+    for (const [date, name] of CN_WORKDAY_ENTRIES)
+        out[date] = name;
+    return out;
+})();
+/** Lunar month-length table 1900-2100. Source: solarlunar (MIT), originally Ajing (jjonline). */
+const LUNAR_INFO = [0x04bd8, 0x04ae0, 0x0a570, 0x054d5, 0x0d260, 0x0d950, 0x16554, 0x056a0, 0x09ad0, 0x055d2,
+    0x04ae0, 0x0a5b6, 0x0a4d0, 0x0d250, 0x1d255, 0x0b540, 0x0d6a0, 0x0ada2, 0x095b0, 0x14977,
+    0x04970, 0x0a4b0, 0x0b4b5, 0x06a50, 0x06d40, 0x1ab54, 0x02b60, 0x09570, 0x052f2, 0x04970,
+    0x06566, 0x0d4a0, 0x0ea50, 0x06e95, 0x05ad0, 0x02b60, 0x186e3, 0x092e0, 0x1c8d7, 0x0c950,
+    0x0d4a0, 0x1d8a6, 0x0b550, 0x056a0, 0x1a5b4, 0x025d0, 0x092d0, 0x0d2b2, 0x0a950, 0x0b557,
+    0x06ca0, 0x0b550, 0x15355, 0x04da0, 0x0a5b0, 0x14573, 0x052b0, 0x0a9a8, 0x0e950, 0x06aa0,
+    0x0aea6, 0x0ab50, 0x04b60, 0x0aae4, 0x0a570, 0x05260, 0x0f263, 0x0d950, 0x05b57, 0x056a0,
+    0x096d0, 0x04dd5, 0x04ad0, 0x0a4d0, 0x0d4d4, 0x0d250, 0x0d558, 0x0b540, 0x0b6a0, 0x195a6,
+    0x095b0, 0x049b0, 0x0a974, 0x0a4b0, 0x0b27a, 0x06a50, 0x06d40, 0x0af46, 0x0ab60, 0x09570,
+    0x04af5, 0x04970, 0x064b0, 0x074a3, 0x0ea50, 0x06b58, 0x05ac0, 0x0ab60, 0x096d5, 0x092e0,
+    0x0c960, 0x0d954, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, 0x025d0, 0x092d0, 0x0cab5,
+    0x0a950, 0x0b4a0, 0x0baa4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, 0x15176, 0x052b0, 0x0a930,
+    0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4e0, 0x0d260, 0x0ea65, 0x0d530,
+    0x05aa0, 0x076a3, 0x096d0, 0x04afb, 0x04ad0, 0x0a4d0, 0x1d0b6, 0x0d250, 0x0d520, 0x0dd45,
+    0x0b5a0, 0x056d0, 0x055b2, 0x049b0, 0x0a577, 0x0a4b0, 0x0aa50, 0x1b255, 0x06d20, 0x0ada0,
+    0x14b63, 0x09370, 0x049f8, 0x04970, 0x064b0, 0x168a6, 0x0ea50, 0x06b20, 0x1a6c4, 0x0aae0,
+    0x092e0, 0x0d2e3, 0x0c960, 0x0d557, 0x0d4a0, 0x0da50, 0x05d55, 0x056a0, 0x0a6d0, 0x055d4,
+    0x052d0, 0x0a9b8, 0x0a950, 0x0b4a0, 0x0b6a6, 0x0ad50, 0x055a0, 0x0aba4, 0x0a5b0, 0x052b0,
+    0x0b273, 0x06930, 0x07337, 0x06aa0, 0x0ad50, 0x14b55, 0x04b60, 0x0a570, 0x054e4, 0x0d160,
+    0x0e968, 0x0d520, 0x0daa0, 0x16aa6, 0x056d0, 0x04ae0, 0x0a9d4, 0x0a4d0, 0x0d150, 0x0f252,
+    0x0d520];
+function lunarYearDays(y) {
+    let sum = 348;
+    const info = LUNAR_INFO[y - 1900];
+    for (let i = 0x8000; i > 0x8; i >>= 1) {
+        if (info & i)
+            sum += 1;
+    }
+    return sum + lunarLeapDays(y);
+}
+function lunarLeapMonth(y) {
+    return LUNAR_INFO[y - 1900] & 0xf;
+}
+function lunarLeapDays(y) {
+    if (lunarLeapMonth(y))
+        return LUNAR_INFO[y - 1900] & 0x10000 ? 30 : 29;
+    return 0;
+}
+function lunarMonthDays(y, m) {
+    return LUNAR_INFO[y - 1900] & (0x10000 >> m) ? 30 : 29;
+}
+/**
+ * Convert a Gregorian date to the Chinese lunar calendar (1900-01-31 .. 2100).
+ * Pure table-based conversion; returns null outside the supported range.
+ */
+function solarToLunar(y, m, d) {
+    if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d))
+        return null;
+    if (y < 1900 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31)
+        return null;
+    const ms = Date.UTC(y, m - 1, d);
+    const dt = new Date(ms);
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d)
+        return null;
+    if (y === 1900 && m === 1 && d < 31)
+        return null;
+    let offset = Math.round((ms - Date.UTC(1900, 0, 31)) / 86400000);
+    let i;
+    let temp = 0;
+    for (i = 1900; i < 2101 && offset > 0; i++) {
+        temp = lunarYearDays(i);
+        offset -= temp;
+    }
+    if (offset < 0) {
+        offset += temp;
+        i--;
+    }
+    const lunarYear = i;
+    const leapMonth = lunarLeapMonth(lunarYear);
+    let isLeap = false;
+    for (i = 1; i < 13 && offset > 0; i++) {
+        if (leapMonth > 0 && i === leapMonth + 1 && isLeap === false) {
+            --i;
+            isLeap = true;
+            temp = lunarLeapDays(lunarYear);
+        }
+        else {
+            temp = lunarMonthDays(lunarYear, i);
+        }
+        if (isLeap === true && i === leapMonth + 1)
+            isLeap = false;
+        offset -= temp;
+    }
+    if (offset === 0 && leapMonth > 0 && i === leapMonth + 1) {
+        if (isLeap)
+            isLeap = false;
+        else {
+            isLeap = true;
+            --i;
+        }
+    }
+    if (offset < 0) {
+        offset += temp;
+        --i;
+    }
+    return { lYear: lunarYear, lMonth: i, lDay: offset + 1, isLeap };
+}
+/**
+ * Qingming (清明) day of April for a Gregorian year (1900-2100). Uses the
+ * standard century formula [Y*0.2422+C]-[Y/4] (C=5.59 for 1900s, 4.81 for
+ * 2000s; 2100 corrected to April 5).
+ */
+function qingmingDay(year) {
+    if (!Number.isInteger(year) || year < 1900 || year > 2100)
+        return null;
+    if (year === 2100)
+        return 5;
+    const yy = year % 100;
+    const c = year <= 1999 ? 5.59 : 4.81;
+    return Math.floor(yy * 0.2422 + c) - Math.floor(yy / 4);
+}
+const STATUTORY_CACHE = {};
+/**
+ * Mathematically computed statutory holiday days for one year (from 2025,
+ * when the revised national holiday rules took effect): New Year's Day,
+ * Spring Festival Eve + lunar 1/1..1/3, Qingming, Labour Day (May 1-2),
+ * Dragon Boat (lunar 5/5), Mid-Autumn (lunar 8/15), National Day (Oct 1-3).
+ * This covers festival days only; the extended days off and adjusted
+ * workdays come from the official annual schedule (built-in/dynamic).
+ */
+function statutoryHolidaysForYear(year) {
+    if (Object.prototype.hasOwnProperty.call(STATUTORY_CACHE, year))
+        return STATUTORY_CACHE[year];
+    const map = {};
+    if (!Number.isInteger(year) || year < 2025 || year > 2100) {
+        STATUTORY_CACHE[year] = map;
+        return map;
+    }
+    map[year + '-01-01'] = '元旦';
+    map[year + '-05-01'] = '劳动节';
+    map[year + '-05-02'] = '劳动节';
+    map[year + '-10-01'] = '国庆节';
+    map[year + '-10-02'] = '国庆节';
+    map[year + '-10-03'] = '国庆节';
+    const q = qingmingDay(year);
+    if (q !== null)
+        map[year + '-04-' + pad2(q)] = '清明节';
+    const start = Date.UTC(year, 0, 1);
+    const end = Date.UTC(year, 11, 31);
+    for (let t = start; t <= end; t += 86400000) {
+        const dt = new Date(t);
+        const gy = dt.getUTCFullYear(), gm = dt.getUTCMonth() + 1, gd = dt.getUTCDate();
+        const lunar = solarToLunar(gy, gm, gd);
+        if (!lunar || lunar.isLeap)
+            continue;
+        const key = dateKey({ y: gy, mo: gm, d: gd });
+        if (lunar.lMonth === 1 && lunar.lDay === 1) {
+            for (const off of [-1, 0, 1, 2]) {
+                const n = new Date(t + off * 86400000);
+                map[dateKey({ y: n.getUTCFullYear(), mo: n.getUTCMonth() + 1, d: n.getUTCDate() })] = '春节';
+            }
+        }
+        else if (lunar.lMonth === 5 && lunar.lDay === 5) {
+            map[key] = '端午节';
+        }
+        else if (lunar.lMonth === 8 && lunar.lDay === 15) {
+            map[key] = '中秋节';
+        }
+    }
+    STATUTORY_CACHE[year] = map;
+    return map;
+}
+/**
+ * Classify one YYYY-MM-DD date. Precedence: custom holidays, custom workdays,
+ * built-in CN calendar (when holidayCalendar === 'CN'), then normal weekday
+ * handling by the caller.
+ */
+function classifyDay(date, input) {
+    if (Array.isArray(input.customHolidays) && input.customHolidays.includes(date)) {
+        return { kind: 'holiday', name: '自定义节假日', source: 'custom' };
+    }
+    if (Array.isArray(input.customWorkdays) && input.customWorkdays.includes(date)) {
+        return { kind: 'workday', name: '自定义调休上班日', source: 'custom' };
+    }
+    if (input.holidayCalendar === 'CN') {
+        // Dynamic official schedule (holiday-cn) overrides the built-in table.
+        if (input.dynamicHolidays && input.dynamicHolidays[date] !== undefined) {
+            return { kind: 'holiday', name: input.dynamicHolidays[date], source: 'dynamic' };
+        }
+        if (input.dynamicWorkdays && input.dynamicWorkdays[date] !== undefined) {
+            return { kind: 'workday', name: input.dynamicWorkdays[date], source: 'dynamic' };
+        }
+        const h = CN_HOLIDAYS[date];
+        if (h !== undefined)
+            return { kind: 'holiday', name: h, source: 'CN' };
+        const w = CN_WORKDAYS[date];
+        if (w !== undefined)
+            return { kind: 'workday', name: w, source: 'CN' };
+        // Mathematically computed statutory festival days for any year (2025+).
+        const computed = statutoryHolidaysForYear(Number(date.slice(0, 4)));
+        if (computed[date] !== undefined) {
+            return { kind: 'holiday', name: computed[date], source: 'computed' };
+        }
+    }
+    return { kind: 'normal' };
+}
+/**
+ * dsh-save-money — Dynamic holiday schedule sync helpers.
+ *
+ * The extended days off and adjusted workdays are announced yearly by the
+ * State Council; holiday-cn (NateScarlet) republishes them as one JSON file
+ * per year. These pure helpers parse, validate, merge and cache that official
+ * annual data (host.ts owns network fetch + disk cache + scheduling).
+ *
+ * Inlined into the Host plugin body at build time (scripts/build.js); dist/
+ * holiday-sync.js stays a runnable ESM module for the unit tests.
+ */
+
+/** Retry interval after a failed fetch of a missing year (24 hours). */
+const HOLIDAY_RETRY_MS = 24 * 60 * 60 * 1000;
+/** Maximum number of retries after the initial failed attempt for one year. */
+const HOLIDAY_MAX_RETRIES = 7;
+/** Extra random spread added to each retry interval (0-6 hours). */
+const HOLIDAY_RETRY_JITTER_MS = 6 * 60 * 60 * 1000;
+/** Random delay applied before the first startup sync (0-30 seconds). */
+const HOLIDAY_BOOT_JITTER_MS = 30 * 1000;
+/** Maximum number of years kept in the holiday cache (the latest two). */
+const HOLIDAY_MAX_YEARS = 2;
+function clampRandom(random) {
+    const value = Number(typeof random === 'function' ? random() : Math.random());
+    if (!Number.isFinite(value))
+        return 0;
+    return Math.min(1, Math.max(0, value));
+}
+/**
+ * Delay before the next retry: 24 hours plus a random 0-6 hour jitter so
+ * retries do not pile up at the same instant across runs. `failures` is the
+ * number of failed attempts so far (1 after the initial attempt failed).
+ */
+function holidayRetryDelayMs(failures, random = Math.random) {
+    const spread = Math.floor(clampRandom(random) * HOLIDAY_RETRY_JITTER_MS);
+    return HOLIDAY_RETRY_MS + spread;
+}
+/** Random startup delay (0-30 seconds) so clients do not all fetch at once. */
+function holidayBootDelayMs(random = Math.random) {
+    return Math.floor(clampRandom(random) * HOLIDAY_BOOT_JITTER_MS);
+}
+/**
+ * Which years may be requested at the given wall-clock date. The current year
+ * is always allowed (the Host fetches it immediately when missing). The next
+ * year is only pre-fetched in late December (Dec 21-31). A fixed custom URL
+ * without {year} serves one dataset, so only the current year is requested.
+ */
+function holidayFetchYears(clock, customUrl) {
+    const years = [clock.y];
+    const custom = typeof customUrl === 'string' ? customUrl.trim() : '';
+    if (custom && !custom.includes('{year}'))
+        return years;
+    if (clock.mo === 12 && clock.d >= 21)
+        years.push(clock.y + 1);
+    return years;
+}
+/** Default public dataset mirrors (holiday-cn, generated from State Council notices). */
+const HOLIDAY_SOURCE_TEMPLATES = [
+    'https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json',
+    'https://cdn.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json',
+    'https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json',
+];
+function defaultHolidaySourceTemplates() {
+    return HOLIDAY_SOURCE_TEMPLATES.slice();
+}
+/**
+ * Build the fetch sources for one year. A custom URL may contain the
+ * `{year}` placeholder; without it the URL is fetched once and its dataset's
+ * own year is used.
+ */
+function holidaySources(customUrl, year) {
+    const custom = typeof customUrl === 'string' ? customUrl.trim() : '';
+    if (custom) {
+        if (custom.includes('{year}'))
+            return [{ url: custom.split('{year}').join(String(year)), expectedYear: year }];
+        return [{ url: custom }];
+    }
+    return HOLIDAY_SOURCE_TEMPLATES.map((template) => ({
+        url: template.split('{year}').join(String(year)),
+        expectedYear: year,
+    }));
+}
+/** Parse + validate one holiday-cn year file. Malformed input returns null. */
+function parseHolidayYearDataset(json, expectedYear) {
+    if (!json || typeof json !== 'object' || Array.isArray(json))
+        return null;
+    const year = Number(json.year);
+    if (!Number.isInteger(year) || year < 1900 || year > 2200)
+        return null;
+    if (expectedYear !== undefined && year !== expectedYear)
+        return null;
+    if (!Array.isArray(json.days))
+        return null;
+    const holidays = {};
+    const workdays = {};
+    let valid = 0;
+    for (const row of json.days) {
+        if (!row || typeof row !== 'object')
+            continue;
+        const date = typeof row.date === 'string' ? row.date.trim() : '';
+        if (!isValidDateKey(date))
+            continue;
+        const dayYear = Number(date.slice(0, 4));
+        if (dayYear < year - 1 || dayYear > year + 1)
+            continue;
+        if (typeof row.isOffDay !== 'boolean')
+            continue;
+        const rawName = typeof row.name === 'string' ? row.name.trim() : '';
+        if (row.isOffDay) {
+            holidays[date] = rawName || '节假日';
+        }
+        else {
+            workdays[date] = rawName ? (rawName.endsWith('调休') ? rawName : rawName + '调休') : '调休上班日';
+        }
+        valid++;
+    }
+    if (valid === 0)
+        return null;
+    const papers = Array.isArray(json.papers) ? json.papers.filter((p) => typeof p === 'string') : [];
+    return { year, papers, holidays, workdays };
+}
+/**
+ * Keep at most the latest `maxYears` years in the cache, dropping older year
+ * entries and their source records. Returns a new cache object.
+ */
+function trimHolidayCache(cache, maxYears = HOLIDAY_MAX_YEARS) {
+    const limit = Math.max(1, Math.floor(Number(maxYears) || HOLIDAY_MAX_YEARS));
+    const keys = Object.keys(cache.years || {}).sort((a, b) => Number(b) - Number(a));
+    const keep = keys.slice(0, limit);
+    if (keep.length === keys.length)
+        return cache;
+    const years = {};
+    for (const key of keep)
+        years[key] = cache.years[key];
+    const trimmed = { version: 1, updatedAt: cache.updatedAt ?? null, years };
+    if (cache.sources) {
+        const sources = {};
+        for (const key of keep)
+            if (typeof cache.sources[key] === 'string')
+                sources[key] = cache.sources[key];
+        trimmed.sources = sources;
+    }
+    return trimmed;
+}
+/** Return a new cache with one year's data merged (keeps at most the latest two years). */
+function mergeHolidayYear(cache, data, source, at) {
+    const base = cache && cache.version === 1 && cache.years ? cache : { version: 1, updatedAt: null, years: {} };
+    const years = { ...base.years };
+    years[String(data.year)] = {
+        year: data.year,
+        papers: data.papers.slice(),
+        holidays: { ...data.holidays },
+        workdays: { ...data.workdays },
+    };
+    const sources = { ...(base.sources || {}) };
+    if (typeof source === 'string' && source.length > 0)
+        sources[String(data.year)] = source;
+    return trimHolidayCache({
+        version: 1,
+        updatedAt: typeof at === 'string' ? at : base.updatedAt,
+        years,
+        sources,
+    });
+}
+/** Parse a persisted cache file; malformed entries are dropped defensively. */
+function parseHolidayCache(text) {
+    if (typeof text !== 'string' || text.length === 0)
+        return null;
+    let json;
+    try {
+        json = JSON.parse(text);
+    }
+    catch (e) {
+        return null;
+    }
+    if (!json || typeof json !== 'object' || json.version !== 1 || !json.years || typeof json.years !== 'object')
+        return null;
+    const years = {};
+    for (const key of Object.keys(json.years)) {
+        const year = Number(key);
+        if (!Number.isInteger(year) || year < 1900 || year > 2200)
+            continue;
+        const raw = json.years[key];
+        if (!raw || typeof raw !== 'object')
+            continue;
+        const holidays = {};
+        const workdays = {};
+        if (raw.holidays && typeof raw.holidays === 'object') {
+            for (const date of Object.keys(raw.holidays)) {
+                if (isValidDateKey(date) && typeof raw.holidays[date] === 'string')
+                    holidays[date] = raw.holidays[date];
+            }
+        }
+        if (raw.workdays && typeof raw.workdays === 'object') {
+            for (const date of Object.keys(raw.workdays)) {
+                if (isValidDateKey(date) && typeof raw.workdays[date] === 'string')
+                    workdays[date] = raw.workdays[date];
+            }
+        }
+        if (Object.keys(holidays).length === 0 && Object.keys(workdays).length === 0)
+            continue;
+        years[String(year)] = {
+            year,
+            papers: Array.isArray(raw.papers) ? raw.papers.filter((p) => typeof p === 'string') : [],
+            holidays,
+            workdays,
+        };
+    }
+    if (Object.keys(years).length === 0)
+        return null;
+    const cache = {
+        version: 1,
+        updatedAt: typeof json.updatedAt === 'string' ? json.updatedAt : null,
+        years,
+    };
+    if (json.sources && typeof json.sources === 'object') {
+        const sources = {};
+        for (const key of Object.keys(json.sources)) {
+            if (typeof json.sources[key] === 'string')
+                sources[key] = json.sources[key];
+        }
+        cache.sources = sources;
+    }
+    return cache;
+}
+function serializeHolidayCache(cache) {
+    return JSON.stringify({
+        version: 1,
+        updatedAt: cache.updatedAt ?? null,
+        years: cache.years || {},
+        ...(cache.sources ? { sources: cache.sources } : {}),
+    }, null, 2) + '\n';
+}
+/** Flatten all cached years into date -> name maps for the state machine. */
+function flattenHolidayCache(cache) {
+    const holidays = {};
+    const workdays = {};
+    if (!cache || !cache.years)
+        return { holidays, workdays };
+    const years = Object.keys(cache.years).sort();
+    for (const key of years) {
+        const yearData = cache.years[key];
+        if (!yearData)
+            continue;
+        if (yearData.holidays)
+            for (const d of Object.keys(yearData.holidays))
+                holidays[d] = yearData.holidays[d];
+        if (yearData.workdays)
+            for (const d of Object.keys(yearData.workdays))
+                workdays[d] = yearData.workdays[d];
+    }
+    return { holidays, workdays };
+}
+/**
+ * Fetch one year's official schedule, trying each source in order. Network
+ * errors, non-2xx responses, invalid JSON and invalid datasets fall through
+ * to the next source; never throws.
+ */
+async function fetchHolidayYear(year, sources, fetchImpl, timeoutMs = 8000) {
+    const f = typeof fetchImpl === 'function' ? fetchImpl : (typeof fetch === 'function' ? fetch : undefined);
+    if (typeof f !== 'function')
+        return { error: 'fetch unavailable' };
+    let lastError = '';
+    for (const source of sources) {
+        let controller = null;
+        let timer = null;
+        try {
+            controller = typeof AbortController === 'function' ? new AbortController() : null;
+            if (controller && typeof setTimeout === 'function') {
+                timer = setTimeout(() => {
+                    try {
+                        controller.abort();
+                    }
+                    catch (e) { /* ignore */ }
+                }, timeoutMs);
+            }
+            let res;
+            try {
+                res = await f(source.url, {
+                    signal: controller ? controller.signal : undefined,
+                    headers: { accept: 'application/json' },
+                });
+            }
+            finally {
+                if (timer !== null) {
+                    try {
+                        clearTimeout(timer);
+                    }
+                    catch (e) { /* ignore */ }
+                }
+            }
+            if (!res || !res.ok) {
+                lastError = 'HTTP ' + String(res && res.status !== undefined ? res.status : '?');
+                continue;
+            }
+            let json;
+            try {
+                json = await res.json();
+            }
+            catch (e) {
+                lastError = 'invalid JSON from ' + source.url;
+                continue;
+            }
+            const data = parseHolidayYearDataset(json, source.expectedYear);
+            if (!data) {
+                lastError = 'invalid holiday dataset from ' + source.url;
+                continue;
+            }
+            return { data, source: source.url };
+        }
+        catch (e) {
+            lastError = String((e && e.message) || e);
+        }
+    }
+    return { error: lastError || 'holiday schedule fetch failed' };
 }
 /**
  * dsh-save-money — Balance history (sampling queue + persistence), Host side.
@@ -793,6 +1441,11 @@ const CONFIG_DEFAULTS = {
         'other-vision': false,
     },
     activeDays: [1, 2, 3, 4, 5],
+    holidayCalendar: 'CN',
+    customHolidays: [],
+    customWorkdays: [],
+    holidayAutoUpdate: true,
+    holidayUpdateUrl: '',
 };
 const LANGS = ['auto', 'zh', 'zh-TW', 'en', 'de', 'fr', 'es', 'it', 'pt', 'ja', 'ko'];
 const MODEL_APPLY_KEYS = ['official-flash', 'official-pro', 'official-vision', 'other-flash', 'other-pro', 'other-vision'];
@@ -807,6 +1460,7 @@ const ALL_WEEKDAYS = [1, 2, 3, 4, 5, 6, 7];
 // below keeps dist/config.js a runnable ESM module for the unit tests; the
 // inline pass strips the import line (scripts/build.js stripExports) so the
 // same-scope core helpers resolve at runtime inside the plugin body.
+
 
 /** DSH user dir (~/.dsh): exists on Windows / macOS / Linux (balance history lives here). */
 function dshHome() {
@@ -827,6 +1481,8 @@ function cloneDefaults() {
         windows: [],
         modelApply: { ...CONFIG_DEFAULTS.modelApply },
         activeDays: [...CONFIG_DEFAULTS.activeDays],
+        customHolidays: [],
+        customWorkdays: [],
     };
 }
 function isVolatileRef(value) {
@@ -868,6 +1524,11 @@ function cloneConfig(c) {
         showBalance: c.showBalance,
         modelApply: { ...c.modelApply },
         activeDays: [...c.activeDays],
+        holidayCalendar: c.holidayCalendar,
+        customHolidays: [...c.customHolidays],
+        customWorkdays: [...c.customWorkdays],
+        holidayAutoUpdate: c.holidayAutoUpdate,
+        holidayUpdateUrl: c.holidayUpdateUrl,
         windows: c.windows.map((w) => ({ ...w, ...(w.days !== undefined ? { days: [...w.days] } : {}) })),
     };
 }
@@ -927,7 +1588,29 @@ function coerceConfig(raw) {
     if (Array.isArray(raw.activeDays)) {
         next.activeDays = raw.activeDays.filter((d) => Number.isInteger(d) && d >= 1 && d <= 7);
     }
+    if (raw.holidayCalendar === 'none' || raw.holidayCalendar === 'CN')
+        next.holidayCalendar = raw.holidayCalendar;
+    if (Array.isArray(raw.customHolidays))
+        next.customHolidays = normalizeDateList(raw.customHolidays);
+    if (Array.isArray(raw.customWorkdays))
+        next.customWorkdays = normalizeDateList(raw.customWorkdays);
+    if (typeof raw.holidayAutoUpdate === 'boolean')
+        next.holidayAutoUpdate = raw.holidayAutoUpdate;
+    if (typeof raw.holidayUpdateUrl === 'string' && isHolidayUpdateUrl(raw.holidayUpdateUrl)) {
+        next.holidayUpdateUrl = raw.holidayUpdateUrl.trim();
+    }
     return next;
+}
+/** A holiday update URL: empty (built-in mirrors) or an http(s) URL template with optional {year}. */
+function isHolidayUpdateUrl(value) {
+    if (typeof value !== 'string')
+        return false;
+    const v = value.trim();
+    if (v === '')
+        return true;
+    if (v.length > 500 || /\s/.test(v))
+        return false;
+    return /^https?:\/\/\S+$/i.test(v);
 }
 /**
  * Strictly apply a partial config patch to a base config with full
@@ -939,7 +1622,7 @@ function coerceConfig(raw) {
 function applyConfigPatch(base, patch) {
     const p = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : {};
     const next = cloneConfig(base);
-    for (const key of ['enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart', 'lang', 'showBalance', 'modelApply', 'activeDays']) {
+    for (const key of ['enabled', 'timezone', 'warnMinutes', 'windows', 'reconcileOnStart', 'lang', 'showBalance', 'modelApply', 'activeDays', 'holidayCalendar', 'customHolidays', 'customWorkdays', 'holidayAutoUpdate', 'holidayUpdateUrl']) {
         if (p[key] !== undefined)
             next[key] = p[key];
     }
@@ -956,6 +1639,46 @@ function applyConfigPatch(base, patch) {
             !next.activeDays.every((d) => Number.isInteger(d) && d >= 1 && d <= 7)) {
             return { ok: false, error: 'activeDays must be an array of 1-7 (may be empty = never pause)' };
         }
+    }
+    if (next.holidayCalendar !== undefined && next.holidayCalendar !== 'none' && next.holidayCalendar !== 'CN') {
+        return { ok: false, error: "holidayCalendar must be 'none' or 'CN'" };
+    }
+    for (const key of ['customHolidays', 'customWorkdays']) {
+        if (next[key] === undefined)
+            continue;
+        if (!Array.isArray(next[key])) {
+            return { ok: false, error: key + ' must be an array of YYYY-MM-DD dates' };
+        }
+        const seen = new Set();
+        const list = [];
+        for (const item of next[key]) {
+            const value = typeof item === 'string' ? item.trim() : item;
+            if (!isValidDateKey(value)) {
+                return { ok: false, error: key + ' must contain valid YYYY-MM-DD dates' };
+            }
+            if (!seen.has(value)) {
+                seen.add(value);
+                list.push(value);
+            }
+        }
+        list.sort();
+        next[key] = list;
+    }
+    if (Array.isArray(next.customHolidays) && Array.isArray(next.customWorkdays)) {
+        const workdays = new Set(next.customWorkdays);
+        const conflict = next.customHolidays.find((d) => workdays.has(d));
+        if (conflict) {
+            return { ok: false, error: 'date is in both customHolidays and customWorkdays: ' + conflict };
+        }
+    }
+    if (next.holidayAutoUpdate !== undefined && typeof next.holidayAutoUpdate !== 'boolean') {
+        return { ok: false, error: 'holidayAutoUpdate must be a boolean' };
+    }
+    if (next.holidayUpdateUrl !== undefined) {
+        if (!isHolidayUpdateUrl(next.holidayUpdateUrl)) {
+            return { ok: false, error: 'holidayUpdateUrl must be empty or an http(s) URL (optional {year} placeholder)' };
+        }
+        next.holidayUpdateUrl = next.holidayUpdateUrl.trim();
     }
     const v = validateWindows(next.windows, next.timezone);
     if (!v.ok)
@@ -1217,6 +1940,7 @@ function createConfig(initialRaw, deps) {
  * (it imports core.js) for the unit tests.
  */
 
+
 /** Window identity key (pauseAt|resumeAt|timezone) used by end-this-save-mode. */
 function windowKey(w, tz) {
     return w.pauseAt + '|' + w.resumeAt + '|' + (w.timezone || tz);
@@ -1233,15 +1957,24 @@ function computeRawState(now, input) {
     const { enabled, timezone, warnMinutes, windows, activeDays, endWindowUntil, endWindowKey } = input;
     if (!enabled)
         return { name: 'NORMAL', reason: 'disabled' };
+    const todayClock = wallClock(timezone, now);
+    const todayKind = classifyDay(dateKey(todayClock), input).kind;
+    // Statutory holiday (built-in CN calendar or a custom date): no saving all
+    // day, regardless of the weekday switch / window days.
+    if (todayKind === 'holiday') {
+        return { name: 'NORMAL', reason: 'holiday-off' };
+    }
     // Global weekday switch (v1.4.4): weekends off-peak all day → no saving
     // unless the day is checked. Empty array = no active day = never pause;
     // absent/undefined = every day applies. Uses the CONFIG timezone's today.
-    if (activeDays && !activeDays.includes(dowNum(wallClock(timezone, now).weekday))) {
+    // An adjusted workday (调休上班日) overrides the weekday switch.
+    const workdayOverride = todayKind === 'workday';
+    if (!workdayOverride && activeDays && !activeDays.includes(dowNum(todayClock.weekday))) {
         return { name: 'NORMAL', reason: 'weekday-off' };
     }
     for (const w of windows) {
         const tz = w.timezone || timezone;
-        if (windowMatchesAt(w, wallClock(tz, now))) {
+        if (windowMatchesAt(w, wallClock(tz, now), workdayOverride)) {
             // "End this save mode" only affects the exact window it was applied to —
             // a stale endWindowUntil must not suppress later windows.
             if (endWindowUntil > now.getTime() && endWindowKey === windowKey(w, tz))
@@ -1253,7 +1986,20 @@ function computeRawState(now, input) {
     for (const w of windows) {
         const tz = w.timezone || timezone;
         const wc = wallClock(tz, now);
-        const np = nextPause(w, tz, wc);
+        const np = nextPause(w, tz, wc, (day) => {
+            const kind = classifyDay(dateKey(day), input).kind;
+            if (kind === 'holiday')
+                return false;
+            // Adjusted workdays ignore both the global weekday switch and the
+            // window's own 'days' filter.
+            if (kind === 'workday')
+                return true;
+            if (activeDays && !activeDays.includes(dowNum(day.weekday)))
+                return false;
+            if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday)))
+                return false;
+            return true;
+        });
         if (!np)
             continue;
         const delta = np.dayOffset * 1440 + np.minutes - wc.minutes;
@@ -1880,7 +2626,7 @@ function createToolRegistrar(deps) {
         },
         {
             name: 'save_money_configure',
-            description: 'Set the save-money plugin configuration. Partial patch: enabled (bool), timezone (IANA name), warnMinutes (number), reconcileOnStart (bool), lang (auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko), showBalance (bool, shows the DeepSeek account balance in the header; off by default), activeDays (array of ISO weekday ints 1-7, may be empty = never pause; default [1,2,3,4,5] Mon-Fri), modelApply (object of booleans: official-flash / official-pro / official-vision / other-flash / other-pro / other-vision — official = the DeepSeek official API, other = every non-official provider (opencode, relays, ...); checked = pause this model tier inside windows, unchecked = exempt), windows (array of {pauseAt, resumeAt, days?, timezone?}, HH:mm wall-clock in the window timezone). Validates and persists to the active profile patch through DSH configEditor (returns ok:false when the editor/row is unavailable). Returns the applied config.',
+            description: 'Set the save-money plugin configuration. Partial patch: enabled (bool), timezone (IANA name), warnMinutes (number), reconcileOnStart (bool), lang (auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko), showBalance (bool, shows the DeepSeek account balance in the header; off by default), activeDays (array of ISO weekday ints 1-7, may be empty = never pause; default [1,2,3,4,5] Mon-Fri), holidayCalendar ("none"|"CN", default "CN": skip China statutory holidays and treat adjusted workdays as working days), customHolidays (array of YYYY-MM-DD dates skipped regardless of weekday; overrides other sources), customWorkdays (array of YYYY-MM-DD dates treated as working days, ignoring activeDays and per-window days), holidayAutoUpdate (bool, default true: fetch the yearly official holiday schedule online and cache it; falls back to built-in 2025-2027 + mathematically computed statutory festival days), holidayUpdateUrl (optional http(s) URL template with {year} for a holiday-cn-style JSON dataset; empty = built-in mirrors), modelApply (object of booleans: official-flash / official-pro / official-vision / other-flash / other-pro / other-vision — official = the DeepSeek official API, other = every non-official provider (opencode, relays, ...); checked = pause this model tier inside windows, unchecked = exempt), windows (array of {pauseAt, resumeAt, days?, timezone?}, HH:mm wall-clock in the window timezone). Validates and persists to the active profile patch through DSH configEditor (returns ok:false when the editor/row is unavailable). Returns the applied config.',
             parameters: {
                 type: 'object',
                 properties: {
@@ -1891,6 +2637,11 @@ function createToolRegistrar(deps) {
                     lang: { type: 'string' },
                     showBalance: { type: 'boolean' },
                     activeDays: { type: 'array', items: { type: 'number' } },
+                    holidayCalendar: { type: 'string', enum: ['none', 'CN'] },
+                    customHolidays: { type: 'array', items: { type: 'string' } },
+                    customWorkdays: { type: 'array', items: { type: 'string' } },
+                    holidayAutoUpdate: { type: 'boolean' },
+                    holidayUpdateUrl: { type: 'string' },
                     modelApply: {
                         type: 'object',
                         properties: {
@@ -2022,10 +2773,180 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
         },
     });
     const cfg = cfgRef.cfg;
+    // ---------- Holiday schedule sync (dynamic official annual data) ----------
+    // The lunar/solar math in src/holidays.ts computes statutory festival days
+    // for any year; the extended days off and adjusted workdays come from the
+    // official annual schedule (holiday-cn JSON) fetched here and cached on
+    // disk. Network failure falls back to the cache/built-in table/computed days.
+    const HOLIDAY_FETCH_TIMEOUT_MS = 8000;
+    const holidayCacheFile = (() => {
+        const home = dshHome();
+        return home ? home + '/dsh-save-money-holidays.json' : '';
+    })();
+    let holidayCache = { version: 1, updatedAt: null, years: {} };
+    let holidayFlat = { holidays: {}, workdays: {} };
+    let holidaySyncInfo = { status: 'idle', error: null, source: null };
+    let holidaySyncInFlight = false;
+    let holidayCacheLoad = null;
+    let holidayResyncTimer = null;
+    // Per-year retry state (in-memory, per plugin instance):
+    // failures = failed attempts so far (1 after the initial attempt), nextAt
+    // = earliest time of the next attempt. After the initial failure at most
+    // HOLIDAY_MAX_RETRIES retries are allowed.
+    const holidayRetryState = {};
+    function holidayConfigSig() {
+        return String(cfg.holidayCalendar) + '|' + String(cfg.holidayAutoUpdate) + '|' + String(cfg.holidayUpdateUrl || '');
+    }
+    function rebuildHolidayFlat() {
+        holidayFlat = flattenHolidayCache(holidayCache);
+    }
+    function loadHolidayCacheOnce() {
+        if (holidayCacheLoad)
+            return holidayCacheLoad;
+        holidayCacheLoad = (async () => {
+            const fs = getFs();
+            if (!fs || !holidayCacheFile)
+                return;
+            try {
+                const text = await fs.readText(await fs.resolve(holidayCacheFile));
+                const parsed = parseHolidayCache(text);
+                if (parsed) {
+                    const trimmed = trimHolidayCache(parsed);
+                    holidayCache = trimmed;
+                    rebuildHolidayFlat();
+                    const parsedCount = Object.keys(parsed.years).length;
+                    const keptCount = Object.keys(trimmed.years).length;
+                    console.log('[save-money] holiday cache loaded: ' + Object.keys(trimmed.years).sort().join(', '));
+                    // Old caches may hold more than HOLIDAY_MAX_YEARS years; rewrite the
+                    // file once so the disk copy also keeps only the latest two.
+                    if (keptCount !== parsedCount)
+                        await persistHolidayCache();
+                }
+            }
+            catch (e) { /* no cache yet */ }
+        })();
+        return holidayCacheLoad;
+    }
+    async function persistHolidayCache() {
+        const fs = getFs();
+        if (!fs || !holidayCacheFile)
+            return;
+        try {
+            const target = await fs.resolve(holidayCacheFile);
+            const dir = holidayCacheFile.slice(0, Math.max(holidayCacheFile.lastIndexOf('\\'), holidayCacheFile.lastIndexOf('/')));
+            await fs.writeText(target, serializeHolidayCache(holidayCache), { createMode: 0o600 }, undefined, { mode: 'workspace-write', workspaceRoot: dir });
+        }
+        catch (e) {
+            console.error('[save-money] holiday cache write failed: ' + String((e && e.message) || e));
+        }
+    }
+    function holidaySyncEligible() {
+        return cfg.holidayCalendar === 'CN' && cfg.holidayAutoUpdate !== false;
+    }
+    function holidayNeededYears(now) {
+        return holidayFetchYears(wallClock(cfg.timezone, now), cfg.holidayUpdateUrl);
+    }
+    async function syncHolidays() {
+        try {
+            await loadHolidayCacheOnce();
+        }
+        catch (e) { /* ignore */ }
+        if (!holidaySyncEligible()) {
+            holidaySyncInfo = { status: 'off', error: null, source: null };
+            return;
+        }
+        if (holidaySyncInFlight)
+            return;
+        const now = new Date();
+        const cacheYears = holidayCache && holidayCache.years ? holidayCache.years : {};
+        const neededYears = holidayNeededYears(now);
+        const missingYears = neededYears.filter((year) => !cacheYears[String(year)]);
+        // Never re-fetch years already present in the cache. A missing current
+        // year is fetched immediately; next year is only due from late December
+        // (holidayFetchYears). Failed attempts retry after 24 hours + jitter, at
+        // most HOLIDAY_MAX_RETRIES times. Only one year is fetched per call so
+        // multiple missing years are spread across the 60-second checks.
+        const yearsToFetch = missingYears.filter((year) => {
+            const state = holidayRetryState[String(year)];
+            if (!state)
+                return true;
+            if (state.failures > HOLIDAY_MAX_RETRIES)
+                return false;
+            return now.getTime() >= state.nextAt;
+        });
+        if (yearsToFetch.length === 0) {
+            if (missingYears.length === 0 && holidaySyncInfo.status !== 'ok') {
+                holidaySyncInfo = { ...holidaySyncInfo, status: 'ok', error: null };
+            }
+            return;
+        }
+        holidaySyncInFlight = true;
+        holidaySyncInfo = { ...holidaySyncInfo, status: 'loading', error: null };
+        try {
+            const custom = typeof cfg.holidayUpdateUrl === 'string' ? cfg.holidayUpdateUrl.trim() : '';
+            let changed = false;
+            let okCount = 0;
+            let sourceUsed = null;
+            const errors = [];
+            for (const year of yearsToFetch.slice(0, 1)) {
+                const result = await fetchHolidayYear(year, holidaySources(custom, year), undefined, HOLIDAY_FETCH_TIMEOUT_MS);
+                if (result && result.data) {
+                    holidayCache = mergeHolidayYear(holidayCache, result.data, result.source, now.toISOString());
+                    okCount++;
+                    sourceUsed = result.source || sourceUsed;
+                    delete holidayRetryState[String(year)];
+                    changed = true;
+                }
+                else {
+                    const failures = (holidayRetryState[String(year)]?.failures || 0) + 1;
+                    holidayRetryState[String(year)] = {
+                        failures,
+                        nextAt: Date.now() + holidayRetryDelayMs(failures),
+                    };
+                    errors.push(String(year) + ': ' + String((result && result.error) || 'fetch failed'));
+                }
+            }
+            if (changed) {
+                rebuildHolidayFlat();
+                await persistHolidayCache();
+                // Fetched data may change today's classification: re-evaluate now.
+                applyRuntimeConfigChange();
+            }
+            const currentYear = wallClock(cfg.timezone, now).y;
+            const haveCurrent = !!(holidayCache && holidayCache.years && holidayCache.years[String(currentYear)]);
+            holidaySyncInfo = {
+                status: haveCurrent || okCount > 0 ? 'ok' : 'error',
+                error: haveCurrent || okCount > 0 ? null : (errors.join('; ') || 'holiday schedule fetch failed'),
+                source: sourceUsed || holidaySyncInfo.source || null,
+            };
+        }
+        catch (e) {
+            holidaySyncInfo = { status: 'error', error: String((e && e.message) || e), source: null };
+        }
+        finally {
+            holidaySyncInFlight = false;
+        }
+    }
+    function scheduleHolidaySyncSoon(delayMs = 400) {
+        if (!holidaySyncEligible())
+            return;
+        if (holidayResyncTimer)
+            return;
+        try {
+            holidayResyncTimer = timer.timeout(() => {
+                holidayResyncTimer = null;
+                void syncHolidays();
+            }, delayMs);
+        }
+        catch (e) {
+            holidayResyncTimer = null;
+        }
+    }
     // Stable identity of this apply() instance (diagnostics + hot-update
     // verification): a volatile config edit must leave it unchanged.
     const instanceId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
     const applyConfig = async (patch) => {
+        const beforeHolidaySig = holidayConfigSig();
         const r = await cfgRef.apply(patch);
         // Re-activation resets the one-shot "end this save mode" state: when
         // `enabled` goes false -> true, the user gets a deterministic way to
@@ -2037,8 +2958,11 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
                 console.log('[save-money] re-enabled: end-this-save-mode state reset');
             }
         }
-        if (r && r.ok)
+        if (r && r.ok) {
             applyRuntimeConfigChange();
+            if (beforeHolidaySig !== holidayConfigSig())
+                scheduleHolidaySyncSoon(400);
+        }
         return r;
     };
     const snapshot = () => cfgRef.snapshot();
@@ -2071,6 +2995,11 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
             warnMinutes: cfg.warnMinutes,
             windows: cfg.windows,
             activeDays: cfg.activeDays,
+            holidayCalendar: cfg.holidayCalendar,
+            customHolidays: cfg.customHolidays,
+            customWorkdays: cfg.customWorkdays,
+            dynamicHolidays: holidayFlat.holidays,
+            dynamicWorkdays: holidayFlat.workdays,
             endWindowUntil: S.endWindowUntil,
             endWindowKey: S.endWindowKey,
         });
@@ -2139,6 +3068,7 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
     }
     if (bindVolatile) {
         bindVolatile((_paths) => {
+            const beforeHolidaySig = holidayConfigSig();
             let changed = false;
             try {
                 changed = cfgRef.syncFromLive();
@@ -2147,8 +3077,11 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
                 console.error('[save-money] volatile config sync failed: ' + String((e && e.message) || e));
                 return;
             }
-            if (changed)
+            if (changed) {
                 applyRuntimeConfigChange();
+                if (beforeHolidaySig !== holidayConfigSig())
+                    scheduleHolidaySyncSoon(400);
+            }
         });
     }
     // Unload: restore any goals this plugin froze (fail-open, never hang).
@@ -2185,6 +3118,7 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
                     console.log('[save-money] startup reconcile restored ' + r.restored + ' goal(s)');
             }
             loadTrackerOnce();
+            void loadHolidayCacheOnce();
         }, 100);
         const tick = timer.interval(() => {
             try {
@@ -2197,6 +3131,10 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
                 // Run the state machine even while disabled so a disable during a
                 // paused window still unfreezes goals instead of leaving them stuck.
                 onTick(new Date());
+                // Cheap due-check: fetches only a missing current year, or next
+                // year during late December (Dec 21-31), respecting the 24h retry
+                // backoff and never re-fetching cached years.
+                void syncHolidays();
             }
             catch (e) {
                 // A timer callback is a host callback: an escaping exception would
@@ -2204,8 +3142,13 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
                 console.error('[save-money] tick failed: ' + String((e && e.message) || e));
             }
         }, 60000);
+        // Spread startup fetches by a random 0-30 seconds; the 60-second tick
+        // also performs a due check, while cached years are always skipped.
+        const holidayBoot = timer.timeout(() => {
+            scheduleHolidaySyncSoon(holidayBootDelayMs());
+        }, 1500);
         return () => {
-            for (const dispose of [boot, tick]) {
+            for (const dispose of [boot, tick, holidayBoot]) {
                 try {
                     dispose();
                 }
@@ -2283,6 +3226,14 @@ function applyWithTimer(ctx, timer, initialConfig, bindVolatile) {
             paused: (S.pauseRecord.paused || []).map((p) => ({ sessionId: p.sessionId, goalId: p.goalId })),
         } : null;
         out.config = snapshot();
+        const eligible = holidaySyncEligible();
+        out.holidaySync = {
+            status: eligible ? holidaySyncInfo.status : 'off',
+            error: holidaySyncInfo.error || null,
+            source: holidaySyncInfo.source || null,
+            updatedAt: holidayCache && holidayCache.updatedAt ? holidayCache.updatedAt : null,
+            years: holidayCache && holidayCache.years ? Object.keys(holidayCache.years).map(Number).sort((a, b) => a - b) : [],
+        };
         return out;
     }
     // ---- Host RPC (dynamic-plugin form: harness sandbox) + HTTP endpoints

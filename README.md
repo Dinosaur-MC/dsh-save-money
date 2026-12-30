@@ -23,6 +23,7 @@ Each bar is a 10-minute window: the X axis shows whole-hour ticks, the Y axis ke
 - **No requests during the window (the saving core)**: inside a pause window the AI sends no new requests to the model service, so **no cost is incurred**; after the window ends (or on disable / end-this-window) everything resumes, with conversation context and in-flight tasks unaffected. **The AI not replying inside a window (including new conversations) is expected** — to resume right away, click the **End this save mode** button (takes effect directly, no AI involved);
 - **Per-model-tier save mode**: decide per model tier which ones pause during windows. The settings panel shows two compact rows — **Official API** (the DeepSeek official API) and **Other API** (EVERY non-official provider: opencode go/zen, relays, SiliconFlow, …) — each with **flash / pro / vision** toggles (vision = `deepseek-v4-flash-vision-exp`), six toggles total. Checked = paused (saving money); unchecked = **exempt** (requests flow even during a window). Defaults: the three official tiers checked, all "other" tiers exempt; your changes are persisted and never reset. Any model whose name carries no flash/pro/vision marker (legacy `chat`/`reasoner`, unknown models, anything else) is always exempt — it can never block your requests;
 - **Global weekday switch**: one row above the window list — 一 ☑️ 二 ☑️ 三 ☑️ 四 ☑️ 五 ☑️ 六 ⬜ 日 ⬜. Saving applies only on the checked days (default **Mon–Fri** — under the 2026-08-23 peak/off-peak rule weekends are off-peak all day, so nothing pauses on Sat/Sun). Composed with each window's own per-weekday filter: both must match for a window to apply;
+- **Statutory holidays (computed + dynamically updated)**: statutory festival days (New Year's Day, Spring Festival Eve + lunar 1/1–1/3, Qingming, Labour Day May 1–2, Dragon Boat lunar 5/5, Mid-Autumn lunar 8/15, National Day Oct 1–3) are calculated from the Chinese lunar calendar and the Qingming solar-term formula for any year from 2025 to 2099, so dates outside the bundled data are still covered offline. The extended days off and adjusted weekend workdays (调休上班日) are updated online from the official annual schedule (holiday-cn JSON mirrors, optional custom source via `holidayUpdateUrl`), cached in `~/.dsh/dsh-save-money-holidays.json` (only the latest two years are kept; older years are trimmed on load/merge and the trimmed cache is rewritten); cached years are never re-fetched — a missing current year is fetched immediately, next year's data is requested only from late December (Dec 21–31), and failed attempts retry every 24 hours plus up to 6 hours of random jitter, at most 7 retries per year (per plugin run), with a random 0–30 s startup delay and at most one year fetched per 60-second check, while `holidayCalendar` is `CN` and `holidayAutoUpdate` is on; a built-in official seed for 2025–2027 remains as fallback. Precedence: custom dates > dynamic schedule > built-in seed > computed statutory days. Statutory holidays never pause even on checked weekdays (`holiday-off`); adjusted workdays count as working days and override the weekday switch and per-window `days`. Settings exposes "Follow China statutory holidays" (on by default), "Auto-update holiday schedule (online)" (on by default), the optional update source, custom holiday / working-day date lists and the sync status. Config fields `holidayCalendar`, `customHolidays`, `customWorkdays`, `holidayAutoUpdate`, `holidayUpdateUrl` are volatile and accepted by `save_money_configure`; `save_money_status` adds `holidaySync` (status, years, updatedAt, source, error);
 - **End this save mode (one-shot, current window only)**: the banner and settings-popover button end the **currently active** pause window only — if paused, tasks resume immediately and the gate opens; if a pause is upcoming, it is cancelled. The window is skipped until its resume time, then the state clears automatically. The **next window (today or later) still takes effect**, and the persistent **Enable** flag is never touched, so you cannot accidentally leave the feature disabled;
 - **UI reminders**: top floating banner (light yellow for upcoming pause / light red for paused, with the **End this save mode** button) + the single persistent session-header entry (next to the Session log, "Save · 🟢 Working" colored status text; click to expand settings), colors follow the state in real time;
 - **Timezone support**: IANA timezone dropdown, browser auto-detection with Beijing time (+8) fallback; UTC projection checked (Beijing 09:00 == UTC 01:00);
@@ -100,13 +101,13 @@ npm install
 cd plugin
 npm pack                    # runs the build automatically; produces the plugin tarball
 
-ls                          # check the tarball name, e.g. dsh-save-money-1.6.0.tgz
+ls                          # check the tarball name, e.g. dsh-save-money-1.7.0.tgz
 
 cd ~/app/deepseek-harness   # change to your harness directory (clone it first if missing — see "0." below)
 
 pnpm dsh plugin --profile web remove dsh-save-money   # only if you installed it before; skip if you haven't
 
-pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.6.0.tgz   # use the name from `ls` above
+pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.7.0.tgz   # use the name from `ls` above
 
 pnpm dsh --profile web      # starts DeepSeek Harness — the plugin appears top-right in the session header
 ```
@@ -178,7 +179,7 @@ The bundle is a small `.tgz` that you build once and install anywhere. **You do 
 cd dsh-save-money
 npm install             # first clone only (typescript dev dependency)
 cd plugin
-npm pack                # runs the prepare build automatically; produces dsh-save-money-1.6.0.tgz
+npm pack                # runs the prepare build automatically; produces dsh-save-money-1.7.0.tgz
 ```
 
 `plugin/` is the standard bundle layout: `package.json` declares `dsh.bundle.patch` + `dsh.client`, `cordis.patch.yml` inserts the plugin row, `index.js` is the Host module and `client.js` the browser UI bundle.
@@ -186,16 +187,16 @@ npm pack                # runs the prepare build automatically; produces dsh-sav
 **Step 2 — copy the tgz to the target machine** (scp / USB stick / however you move files; run this on the build machine, **one directory above** the repository, adjusting the path to yours):
 
 ```sh
-scp dsh-save-money/plugin/dsh-save-money-1.6.0.tgz pi@<pi-ip>:~/
+scp dsh-save-money/plugin/dsh-save-money-1.7.0.tgz pi@<pi-ip>:~/
 ```
 
 **Step 3 — install into a profile** (on the target machine; first run initializes the profile with `@deepseek-ai/dsh-base`):
 
 ```sh
 # DSH run from source (inside the deepseek-harness directory):
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
+pnpm dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
 # npx-launched (Step 0, option A) or globally installed dsh: works from any directory
-npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
+npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
 ```
 
 > Both commands do the same thing: install the tgz into `~/.dsh/profiles/web/node_modules/`. Use whichever matches how you start DSH.
@@ -218,11 +219,11 @@ pnpm dsh --profile web                 # Ctrl+C to stop an already-running insta
 ```sh
 # on the build machine:
 cd dsh-save-money && git pull && cd plugin && npm pack    # fresh dsh-save-money-<new>.tgz
-scp dsh-save-money/plugin/dsh-save-money-1.6.0.tgz pi@<pi-ip>:~/
+scp dsh-save-money/plugin/dsh-save-money-1.7.0.tgz pi@<pi-ip>:~/
 
 # on the target:
 pnpm dsh plugin --profile web remove dsh-save-money
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.6.0.tgz
+pnpm dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
 pnpm dsh --profile web                # restart, then hard-refresh the browser
 ```
 
@@ -277,7 +278,7 @@ DSH hot-replaces the plugin within ~0.1s (look for `[hmr]` logs in the terminal)
 
 Settings are stored **in the active profile's DSH patch** — the row config in `~/.dsh/profiles/<profile>/cordis.patch.yml` (or the shared home patch `~/.dsh/cordis.patch.yml` when a home override owns the row). DSH's base bundle provides the optional `configEditor` service:
 
-- **Read**: Loader validates this plugin's row config against the exported schemastery `Config` schema (filling defaults), then passes volatile references to `apply(ctx, config)`. The plugin reads their current values for each operation; semantic checks (IANA timezone, window overlap, weekday ranges, ...) stay in the config controller.
+- **Read**: Loader validates this plugin's row config against the exported schemastery `Config` schema (filling defaults), then passes volatile references to `apply(ctx, config)`. The plugin reads their current values for each operation; semantic checks (IANA timezone, window overlap, weekday ranges, holiday date format and duplicates, ...) stay in the config controller.
 - **Write**: the UI applies each change immediately and coalesces rapid edits (120 ms window, serialized background queue) before persisting with `ctx.configEditor.edit(entry, ...)`, which atomically updates the active profile's patch. Every runtime field is declared `.volatile()`, so the Loader commits new values into the running plugin's stable references and emits `loader/volatile-update` instead of remounting the plugin — timers, `/save-money/*` routes and in-memory pause/end-window state stay alive. The Host immediately re-evaluates the request gate and goal freeze/unfreeze state (including unfreezing when disabled). Short 404/405/network gaps from other reload causes are still retried with backoff before a save is considered failed. Unchanged values skip the save entirely; a failed validation/save rolls the UI back to the Host state and shows the error in the settings panel. A failed validation or an unavailable row/editor never claims success.
 - **Isolation**: profiles use their own patch and `documentPath`; there is no shared pointer file. Deleting the plugin's config entry from the profile patch resets its settings.
 - **No configEditor?** The plugin still loads and runs from the row config/defaults (`configEditorAvailable: false`, `configPath: null` in `save_money_status`), but configure requests return `{ ok: false, error }` instead of pretending to save.

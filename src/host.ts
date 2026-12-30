@@ -97,8 +97,20 @@ declare function wallClock(tz: string, date: Date): WallClock
 declare function parseHHMM(s: string): number | null
 declare function wallToUTC(tz: string, y: number, mo: number, d: number, hhmm: number): number
 declare function createConfig(initialRaw: any, deps: any): any
+declare function dshHome(): string
 declare function computeRawState(now: Date, input: any): RawState
 declare function windowKey(w: TimeWindow, tz: string): string
+declare function parseHolidayCache(text: any): any
+declare function serializeHolidayCache(cache: any): string
+declare function mergeHolidayYear(cache: any, data: any, source?: string, at?: string): any
+declare function flattenHolidayCache(cache: any): { holidays: Record<string, string>; workdays: Record<string, string> }
+declare function holidaySources(customUrl: any, year: number): any[]
+declare function fetchHolidayYear(year: number, sources: any[], fetchImpl?: any, timeoutMs?: number): Promise<any>
+declare function holidayFetchYears(clock: { y: number; mo: number; d: number }, customUrl?: string): number[]
+declare const HOLIDAY_MAX_RETRIES: number
+declare function holidayRetryDelayMs(failures: number, random?: () => number): number
+declare function holidayBootDelayMs(random?: () => number): number
+declare function trimHolidayCache(cache: any, maxYears?: number): any
 // Host sub-modules (inlined at build time; factories share the state object
 // `S` and receive the live config via getCfg).
 declare function createGoalManager(ctx: any, S: any, getCfg: () => any): {
@@ -171,10 +183,161 @@ function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: a
       },
     })
     const cfg = cfgRef.cfg
+    // ---------- Holiday schedule sync (dynamic official annual data) ----------
+    // The lunar/solar math in src/holidays.ts computes statutory festival days
+    // for any year; the extended days off and adjusted workdays come from the
+    // official annual schedule (holiday-cn JSON) fetched here and cached on
+    // disk. Network failure falls back to the cache/built-in table/computed days.
+    const HOLIDAY_FETCH_TIMEOUT_MS = 8000
+    const holidayCacheFile = (() => {
+      const home = dshHome()
+      return home ? home + '/dsh-save-money-holidays.json' : ''
+    })()
+    let holidayCache: any = { version: 1, updatedAt: null, years: {} }
+    let holidayFlat: { holidays: Record<string, string>; workdays: Record<string, string> } = { holidays: {}, workdays: {} }
+    let holidaySyncInfo: any = { status: 'idle', error: null, source: null }
+    let holidaySyncInFlight = false
+    let holidayCacheLoad: Promise<void> | null = null
+    let holidayResyncTimer: any = null
+    // Per-year retry state (in-memory, per plugin instance):
+    // failures = failed attempts so far (1 after the initial attempt), nextAt
+    // = earliest time of the next attempt. After the initial failure at most
+    // HOLIDAY_MAX_RETRIES retries are allowed.
+    const holidayRetryState: Record<string, { failures: number; nextAt: number }> = {}
+    function holidayConfigSig(): string {
+      return String(cfg.holidayCalendar) + '|' + String(cfg.holidayAutoUpdate) + '|' + String(cfg.holidayUpdateUrl || '')
+    }
+    function rebuildHolidayFlat(): void {
+      holidayFlat = flattenHolidayCache(holidayCache)
+    }
+    function loadHolidayCacheOnce(): Promise<void> {
+      if (holidayCacheLoad) return holidayCacheLoad
+      holidayCacheLoad = (async () => {
+        const fs = getFs()
+        if (!fs || !holidayCacheFile) return
+        try {
+          const text = await fs.readText(await fs.resolve(holidayCacheFile))
+          const parsed = parseHolidayCache(text)
+          if (parsed) {
+            const trimmed = trimHolidayCache(parsed)
+            holidayCache = trimmed
+            rebuildHolidayFlat()
+            const parsedCount = Object.keys(parsed.years).length
+            const keptCount = Object.keys(trimmed.years).length
+            console.log('[save-money] holiday cache loaded: ' + Object.keys(trimmed.years).sort().join(', '))
+            // Old caches may hold more than HOLIDAY_MAX_YEARS years; rewrite the
+            // file once so the disk copy also keeps only the latest two.
+            if (keptCount !== parsedCount) await persistHolidayCache()
+          }
+        } catch (e) { /* no cache yet */ }
+      })()
+      return holidayCacheLoad
+    }
+    async function persistHolidayCache(): Promise<void> {
+      const fs = getFs()
+      if (!fs || !holidayCacheFile) return
+      try {
+        const target = await fs.resolve(holidayCacheFile)
+        const dir = holidayCacheFile.slice(0, Math.max(holidayCacheFile.lastIndexOf('\\'), holidayCacheFile.lastIndexOf('/')))
+        await fs.writeText(target, serializeHolidayCache(holidayCache), { createMode: 0o600 }, undefined,
+          { mode: 'workspace-write', workspaceRoot: dir })
+      } catch (e: any) {
+        console.error('[save-money] holiday cache write failed: ' + String((e && e.message) || e))
+      }
+    }
+    function holidaySyncEligible(): boolean {
+      return cfg.holidayCalendar === 'CN' && cfg.holidayAutoUpdate !== false
+    }
+    function holidayNeededYears(now: Date): number[] {
+      return holidayFetchYears(wallClock(cfg.timezone, now), cfg.holidayUpdateUrl)
+    }
+    async function syncHolidays(): Promise<void> {
+      try { await loadHolidayCacheOnce() } catch (e) { /* ignore */ }
+      if (!holidaySyncEligible()) {
+        holidaySyncInfo = { status: 'off', error: null, source: null }
+        return
+      }
+      if (holidaySyncInFlight) return
+      const now = new Date()
+      const cacheYears = holidayCache && holidayCache.years ? holidayCache.years : {}
+      const neededYears = holidayNeededYears(now)
+      const missingYears = neededYears.filter((year) => !cacheYears[String(year)])
+      // Never re-fetch years already present in the cache. A missing current
+      // year is fetched immediately; next year is only due from late December
+      // (holidayFetchYears). Failed attempts retry after 24 hours + jitter, at
+      // most HOLIDAY_MAX_RETRIES times. Only one year is fetched per call so
+      // multiple missing years are spread across the 60-second checks.
+      const yearsToFetch = missingYears.filter((year) => {
+        const state = holidayRetryState[String(year)]
+        if (!state) return true
+        if (state.failures > HOLIDAY_MAX_RETRIES) return false
+        return now.getTime() >= state.nextAt
+      })
+      if (yearsToFetch.length === 0) {
+        if (missingYears.length === 0 && holidaySyncInfo.status !== 'ok') {
+          holidaySyncInfo = { ...holidaySyncInfo, status: 'ok', error: null }
+        }
+        return
+      }
+      holidaySyncInFlight = true
+      holidaySyncInfo = { ...holidaySyncInfo, status: 'loading', error: null }
+      try {
+        const custom = typeof cfg.holidayUpdateUrl === 'string' ? cfg.holidayUpdateUrl.trim() : ''
+        let changed = false
+        let okCount = 0
+        let sourceUsed: string | null = null
+        const errors: string[] = []
+        for (const year of yearsToFetch.slice(0, 1)) {
+          const result = await fetchHolidayYear(year, holidaySources(custom, year), undefined, HOLIDAY_FETCH_TIMEOUT_MS)
+          if (result && result.data) {
+            holidayCache = mergeHolidayYear(holidayCache, result.data, result.source, now.toISOString())
+            okCount++
+            sourceUsed = result.source || sourceUsed
+            delete holidayRetryState[String(year)]
+            changed = true
+          } else {
+            const failures = (holidayRetryState[String(year)]?.failures || 0) + 1
+            holidayRetryState[String(year)] = {
+              failures,
+              nextAt: Date.now() + holidayRetryDelayMs(failures),
+            }
+            errors.push(String(year) + ': ' + String((result && result.error) || 'fetch failed'))
+          }
+        }
+        if (changed) {
+          rebuildHolidayFlat()
+          await persistHolidayCache()
+          // Fetched data may change today's classification: re-evaluate now.
+          applyRuntimeConfigChange()
+        }
+        const currentYear = wallClock(cfg.timezone, now).y
+        const haveCurrent = !!(holidayCache && holidayCache.years && holidayCache.years[String(currentYear)])
+        holidaySyncInfo = {
+          status: haveCurrent || okCount > 0 ? 'ok' : 'error',
+          error: haveCurrent || okCount > 0 ? null : (errors.join('; ') || 'holiday schedule fetch failed'),
+          source: sourceUsed || holidaySyncInfo.source || null,
+        }
+      } catch (e: any) {
+        holidaySyncInfo = { status: 'error', error: String((e && e.message) || e), source: null }
+      } finally {
+        holidaySyncInFlight = false
+      }
+    }
+    function scheduleHolidaySyncSoon(delayMs: number = 400): void {
+      if (!holidaySyncEligible()) return
+      if (holidayResyncTimer) return
+      try {
+        holidayResyncTimer = timer!.timeout(() => {
+          holidayResyncTimer = null
+          void syncHolidays()
+        }, delayMs)
+      } catch (e) { holidayResyncTimer = null }
+    }
     // Stable identity of this apply() instance (diagnostics + hot-update
     // verification): a volatile config edit must leave it unchanged.
     const instanceId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8)
     const applyConfig = async (patch: any) => {
+      const beforeHolidaySig = holidayConfigSig()
       const r = await cfgRef.apply(patch)
       // Re-activation resets the one-shot "end this save mode" state: when
       // `enabled` goes false -> true, the user gets a deterministic way to
@@ -186,7 +349,10 @@ function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: a
           console.log('[save-money] re-enabled: end-this-save-mode state reset')
         }
       }
-      if (r && r.ok) applyRuntimeConfigChange()
+      if (r && r.ok) {
+        applyRuntimeConfigChange()
+        if (beforeHolidaySig !== holidayConfigSig()) scheduleHolidaySyncSoon(400)
+      }
       return r
     }
     const snapshot = () => cfgRef.snapshot()
@@ -221,6 +387,11 @@ function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: a
         warnMinutes: cfg.warnMinutes,
         windows: cfg.windows,
         activeDays: cfg.activeDays,
+        holidayCalendar: cfg.holidayCalendar,
+        customHolidays: cfg.customHolidays,
+        customWorkdays: cfg.customWorkdays,
+        dynamicHolidays: holidayFlat.holidays,
+        dynamicWorkdays: holidayFlat.workdays,
         endWindowUntil: S.endWindowUntil,
         endWindowKey: S.endWindowKey,
       })
@@ -283,6 +454,7 @@ function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: a
     }
     if (bindVolatile) {
       bindVolatile((_paths?: any) => {
+        const beforeHolidaySig = holidayConfigSig()
         let changed = false
         try {
           changed = cfgRef.syncFromLive()
@@ -290,7 +462,10 @@ function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: a
           console.error('[save-money] volatile config sync failed: ' + String((e && e.message) || e))
           return
         }
-        if (changed) applyRuntimeConfigChange()
+        if (changed) {
+          applyRuntimeConfigChange()
+          if (beforeHolidaySig !== holidayConfigSig()) scheduleHolidaySyncSoon(400)
+        }
       })
     }
     // Unload: restore any goals this plugin froze (fail-open, never hang).
@@ -327,6 +502,7 @@ function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: a
           if (r.restored > 0) console.log('[save-money] startup reconcile restored ' + r.restored + ' goal(s)')
         }
         loadTrackerOnce()
+        void loadHolidayCacheOnce()
       }, 100)
       const tick = timer!.interval(() => {
         try {
@@ -338,14 +514,23 @@ function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: a
           // Run the state machine even while disabled so a disable during a
           // paused window still unfreezes goals instead of leaving them stuck.
           onTick(new Date())
+          // Cheap due-check: fetches only a missing current year, or next
+          // year during late December (Dec 21-31), respecting the 24h retry
+          // backoff and never re-fetching cached years.
+          void syncHolidays()
         } catch (e: any) {
           // A timer callback is a host callback: an escaping exception would
           // be an uncaughtException and crash the harness. Log and continue.
           console.error('[save-money] tick failed: ' + String((e && e.message) || e))
         }
       }, 60000)
+      // Spread startup fetches by a random 0-30 seconds; the 60-second tick
+      // also performs a due check, while cached years are always skipped.
+      const holidayBoot = timer!.timeout(() => {
+        scheduleHolidaySyncSoon(holidayBootDelayMs())
+      }, 1500)
       return () => {
-        for (const dispose of [boot, tick]) {
+        for (const dispose of [boot, tick, holidayBoot]) {
           try { dispose() } catch (e) { /* unload must never throw */ }
         }
       }
@@ -415,6 +600,14 @@ function applyWithTimer(ctx: CtxLike, timer: CtxLike['timer'], initialConfig?: a
         paused: (S.pauseRecord.paused || []).map((p: any) => ({ sessionId: p.sessionId, goalId: p.goalId })),
       } : null
       out.config = snapshot()
+      const eligible = holidaySyncEligible()
+      out.holidaySync = {
+        status: eligible ? holidaySyncInfo.status : 'off',
+        error: holidaySyncInfo.error || null,
+        source: holidaySyncInfo.source || null,
+        updatedAt: holidayCache && holidayCache.updatedAt ? holidayCache.updatedAt : null,
+        years: holidayCache && holidayCache.years ? Object.keys(holidayCache.years).map(Number).sort((a: number, b: number) => a - b) : [],
+      }
       return out
     }
 
