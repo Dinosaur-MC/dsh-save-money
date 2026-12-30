@@ -6,7 +6,7 @@ Schedule pause/resume windows for **DeepSeek Harness (DSH)**. Inside a window ru
 
 English | [简体中文](./README.zh.md)
 
-> **Compatibility**: DSH `>=0.3.0-0 <0.5.0-0` · **Version**: 1.7.0 · **License**: MIT
+> **Compatibility**: DSH `>=0.2.2-alpha.3` · **Version**: 1.7.0 · **License**: MIT
 
 ## Highlights
 

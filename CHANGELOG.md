@@ -12,6 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Holiday settings + config fields**: settings adds "Follow China statutory holidays" (on by default), "Auto-update holiday schedule (online)" (on by default), an optional update source URL template (`{year}`), custom holiday / working-day date lists (`YYYY-MM-DD`) and the sync status. `holidayCalendar` (`CN`/`none`), `customHolidays`, `customWorkdays`, `holidayAutoUpdate`, `holidayUpdateUrl` are all volatile (hot reload without remount) and accepted by `save_money_configure`; `save_money_status` adds `holidaySync` (status, years, updatedAt, source, error). Validation rejects malformed dates, a date listed in both custom lists, and invalid update URLs.
 - **Header popovers**: the save-money settings popover and the balance spend-chart popover are now mutually exclusive, close on outside click / Escape / window resize, anchor under their trigger and stay inside the viewport, refresh status when opened, and their triggers are keyboard-accessible buttons with expanded state.
 
+### Changed
+
+- **DSH compatibility range**: `engines.dsh` is now `>=0.2.2-alpha.3` with no upper bound. Runtime probes across DSH 0.2.2-alpha.3, 0.2.2-rc.1, 0.2.2-rc.5, 0.2.3-alpha.2, 0.2.3-alpha.3, 0.3.0-alpha.1, 0.3.0-rc.2, 0.4.0-alpha.1, 0.4.0-rc.1, 0.4.0-rc.2 and 0.4.1-alpha.1 all passed plugin load, status, config save and client bundle checks; 0.2.2-alpha.2 fails config save (`next is not a function`) and is excluded.
+
 ## [1.6.0] — 2026-12-30
 
 ### Changed
@@ -50,7 +54,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Configuration now lives in the active profile's patch** (via DSH `configEditor` / `ctx.configEditor.edit`) instead of a workspace `save-money.config.json` and a `~/.dsh/save-money-config-path.json` pointer. `apply(ctx, config)` reads the Loader row config directly; profiles are isolated by construction and no session/cwd/process directory scanning is performed. Saving validates first, serializes writes, re-resolves the own row (bundle id `save-money`, name `dsh-save-money`, or `.../plugin/index.js`) on every attempt, and handles Loader reload/entry replacement races without lost updates or reload loops.
 - **No automatic JSON/pointer migration**: the legacy files are no longer read or written and cannot affect the plugin; re-apply settings once in the UI or via `save_money_configure`. `save_money_status` now reports `configPath` / `configDir` (the real profile patch path, or `null`) and `configEditorAvailable`; the old `workspaceRoot` field is gone.
 - **Graceful optional `configEditor`**: it is NOT in the main `inject` list (it is acquired/listened to through `ctx.inject(['configEditor']) + ctx.get`). Without it the plugin still runs from the row config/defaults, while configure returns `{ ok: false, error }` instead of pretending to save.
-- **DSH 0.3/0.4.x timer compatibility**: the timer service supports both the `std:timer` (0.4-alpha.2+) and `timer` (<=0.3) keys via optional inject while keeping the main `inject` empty; `engines.dsh` declares `>=0.3.0-0 <0.5.0-0` (covers 0.4.1-alpha.1, rejects 0.5.0-0).
+- **DSH 0.3/0.4.x timer compatibility**: the timer service supports both the `std:timer` (0.4-alpha.2+) and `timer` (<=0.3) keys via optional inject while keeping the main `inject` empty; `engines.dsh` originally declared `>=0.3.0-0 <0.5.0-0`, widened in 1.7.0 (see above).
 
 ### Fixed
 

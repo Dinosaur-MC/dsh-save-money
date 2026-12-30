@@ -12,6 +12,10 @@
 - **节假日设置与配置字段**：设置面板新增「按中国法定节假日与调休」（默认开启）、「自动更新节假日安排（联网）」（默认开启）、可选的更新源 URL 模板（`{year}`）、自定义节假日 / 调休上班日日期列表（`YYYY-MM-DD`）以及更新状态。`holidayCalendar`（`CN`/`none`）、`customHolidays`、`customWorkdays`、`holidayAutoUpdate`、`holidayUpdateUrl` 均为 volatile（热更新不重挂），`save_money_configure` 同样支持；`save_money_status` 新增 `holidaySync`（status、years、updatedAt、source、error）。校验会拒绝非法日期、同时出现在两个自定义列表中的日期以及非法更新源 URL。
 - **顶栏弹窗交互**：省钱插件设置弹窗与余额消费图表弹窗改为互斥打开，支持点击外部 / Esc / 窗口缩放关闭，按触发按钮定位并限制在视口内，打开时刷新状态，触发按钮改为可键盘操作的按钮并带展开状态。
 
+### 变更
+
+- **DSH 兼容范围**：`engines.dsh` 改为 `>=0.2.2-alpha.3`，不再设置上界。运行时探测覆盖 DSH 0.2.2-alpha.3、0.2.2-rc.1、0.2.2-rc.5、0.2.3-alpha.2、0.2.3-alpha.3、0.3.0-alpha.1、0.3.0-rc.2、0.4.0-alpha.1、0.4.0-rc.1、0.4.0-rc.2、0.4.1-alpha.1，均通过插件加载、状态查询、配置保存和客户端 bundle 检查；0.2.2-alpha.2 配置保存失败（`next is not a function`），因此排除。
+
 ## [1.6.0] — 2026-12-30
 
 ### 变更
@@ -50,7 +54,7 @@
 - **配置改存到当前 profile 的 patch**（通过 DSH `configEditor` / `ctx.configEditor.edit`），不再使用工作区 `save-money.config.json` 与 `~/.dsh/save-money-config-path.json` 指针。`apply(ctx, config)` 直接读取 Loader 传来的行配置；各 profile 天然隔离，不再扫描 session / cwd / 进程目录。保存先校验、串行化写入，并在每次尝试时重新定位自己的行（bundle id `save-money`、name `dsh-save-money` 或 `.../plugin/index.js`），安全处理 Loader 重载/entry 替换竞态，避免并发覆盖与循环重载。
 - **不做旧 JSON/指针自动迁移**：旧文件不再被读取或写入，也不影响插件运行；请在设置页或通过 `save_money_configure` 重新应用一次设置。`save_money_status` 改为返回真实 profile patch 路径字段 `configPath` / `configDir`（不可用时为 `null`）与 `configEditorAvailable`，旧的 `workspaceRoot` 字段移除。
 - **可选 `configEditor` 降级**：不写进主 `inject`（通过 `ctx.inject(['configEditor']) + ctx.get` 可选获取/监听）。没有它时插件仍按行配置/默认值运行，但配置写入返回 `{ ok: false, error }`，绝不假装已保存。
-- **DSH 0.3/0.4.x 计时器兼容**：计时器同时支持 `std:timer`（0.4-alpha.2+）与 `timer`（<=0.3）双键（通过可选 inject，主 `inject` 保持为空）；`engines.dsh` 声明 `>=0.3.0-0 <0.5.0-0`（覆盖 0.4.1-alpha.1，拒绝 0.5.0-0）。
+- **DSH 0.3/0.4.x 计时器兼容**：计时器同时支持 `std:timer`（0.4-alpha.2+）与 `timer`（<=0.3）双键（通过可选 inject，主 `inject` 保持为空）；`engines.dsh` 最初声明 `>=0.3.0-0 <0.5.0-0`，并在 1.7.0 放宽（见上）。
 
 ### 修复
 
