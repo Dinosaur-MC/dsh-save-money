@@ -2,9 +2,9 @@
  * dsh-save-money — Dynamic holiday schedule sync helpers.
  *
  * The extended days off and adjusted workdays are announced yearly by the
- * State Council; holiday-cn (NateScarlet) republishes them as one JSON file
- * per year. These pure helpers parse, validate, merge and cache that official
- * annual data (host.ts owns network fetch + disk cache + scheduling).
+ * State Council; holiday-cn (NateScarlet, MIT) republishes them as one JSON
+ * file per year. These pure helpers parse, validate, merge and cache that
+ * official annual data (host.ts owns network fetch + disk cache + scheduling).
  *
  * Inlined into the Host plugin body at build time (scripts/build.js); dist/
  * holiday-sync.js stays a runnable ESM module for the unit tests.

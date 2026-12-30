@@ -175,25 +175,28 @@ if (noPush) {
   }
 }
 
-// 7. npm publish — with a TEMPORARY plugin/README.md (copied from the root,
-//    removed right after, even on failure) so the tarball ships the docs
-//    without leaving a permanent copy in plugin/.
+// 7. npm publish — with TEMPORARY plugin/README.md and plugin/LICENSE (copied
+//    from the root, removed right after, even on failure) so the tarball ships
+//    the docs and license without leaving permanent copies in plugin/.
 console.log('--- [7/7] npm publish ./plugin ---')
 if (noPush || noPublish) {
   console.log('  skipped by ' + (noPush ? '--no-push' : '--no-publish'))
 } else {
   const readmeTmp = join(root, 'plugin', 'README.md')
+  const licenseTmp = join(root, 'plugin', 'LICENSE')
   // Filesystem-level copy (no JS buffer round-trip): fast, binary-safe,
   // works on every platform.
   copyFileSync(join(root, 'README.md'), readmeTmp)
+  copyFileSync(join(root, 'LICENSE'), licenseTmp)
   try {
     run('npm publish ./plugin', { cwd: root })
   } finally {
     // Cleanup via Node fs, not a shell command: cross-platform (Windows /
     // Linux / macOS), no shell-injection surface, no dependence on
-    // PowerShell/bash being present, exact errors. The temp README must
-    // never linger.
+    // PowerShell/bash being present, exact errors. Temp files must never
+    // linger.
     try { unlinkSync(readmeTmp) } catch (e) { /* already gone */ }
+    try { unlinkSync(licenseTmp) } catch (e) { /* already gone */ }
   }
 }
 

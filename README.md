@@ -1,39 +1,172 @@
 # dsh-save-money
 
-**Save-money plugin** for DSH (DeepSeek Harness) — define your own "pause / resume" time windows; at pause time running long tasks are **paused** (not stopped) automatically, and they resume when the window ends. Built for LLM API **peak/off-peak pricing** (e.g. DeepSeek peak hours 9:00–12:00, 14:00–18:00 Beijing time, off-peak at half price; since **2026-08-23 weekends are off-peak all day** — the plugin's weekday switch skips Sat/Sun by default), and equally useful for time-of-use electricity rates, bandwidth off-peak shifting, or any "I don't want the machine working during this period" scenario.
+**Pause AI requests during peak-price or chosen hours — without killing the task.**
 
-> Status: ✅ Implemented, continuously maintained. [中文版](./README.zh.md)
+Schedule pause/resume windows for **DeepSeek Harness (DSH)**. Inside a window running tasks are paused (not stopped) and no new model requests are sent; when the window ends everything resumes automatically. Built for peak/off-peak API pricing (e.g. DeepSeek peak hours 09:00–12:00 and 14:00–18:00 Beijing time), time-of-use power, off-peak bandwidth, or any "keep the machine quiet" period.
 
-## Interface
+English | [简体中文](./README.zh.md)
 
-![Save-money plugin screenshot](./screenshot.en.png)
+> **Compatibility**: DSH `>=0.3.0-0 <0.5.0-0` · **Version**: 1.7.0 · **License**: MIT
 
-The colored status text in the top-right of the session header (Save · ⚪/🟢/🟡/🔴, color follows the state) is the single persistent entry — click it to open the settings popover. When a pause is upcoming or active, a reminder banner appears at the top of the page (with the **End this save mode** button).
+## Highlights
 
-With "Show balance" enabled, your official DeepSeek account balance appears next to the status text; **clicking the balance** opens the last-8-hours spend bar chart:
+- **Scheduling that keeps work safe** — multiple pause/resume windows, midnight crossing, per-window weekday filters and IANA timezones. At pause time running tasks are frozen with progress preserved; nothing is interrupted.
+- **China statutory holidays built in** — statutory festival dates are computed for 2025–2099 from Chinese lunar dates and the Qingming solar term, and yearly extended days off + adjusted weekend workdays (调休上班日) are synced from official notices. Custom dates always take precedence; a built-in 2025–2027 seed remains as fallback. Statutory holidays never pause; adjusted workdays count as working days.
+- **Model-tier control** — two groups, **Official API** (DeepSeek) and **Other API** (all non-official providers), each with **flash / pro / vision** switches. Checked = paused during windows; unchecked = exempt. Models without a tier marker are always exempt.
+- **One-click preset, one-shot escape** — add the DeepSeek peak windows (08:58–12:02 and 13:58–18:02, with a 2-minute boundary margin) in one click. **End this save mode** ends only the current window; the persistent Enable switch and future windows are untouched.
+- **Optional balance + spend insights** — show your official DeepSeek balance, hover for 10-minute / 1-hour / 24-hour spend, and click for the last-8-hours bar chart. History is persisted per API-key fingerprint; external spend and top-ups are labelled clearly.
+- **Lightweight and non-intrusive** — no screen lock, no blocking overlay, manual interaction always works. Every runtime setting is volatile: changes apply live without remounting the plugin, and are persisted in the active DSH profile patch.
 
-![Balance and spend bar chart screenshot](./screenshot-balance.en.png)
+## Screenshots
 
-Each bar is a 10-minute window: the X axis shows whole-hour ticks, the Y axis key-point amount ticks (≤5, with gridlines), and hovering shows each window's exact time range and amount. Windows where the balance dropped without any local activity are marked in warning color (changes may come from another device).
+![Save-money settings popover](./screenshot.en.png)
 
-## Features
+Click the colored status badge in the session header (top right) to open the settings popover. The same settings are also available from **Sidebar → Settings → Save-money**. Before a pause and while paused, a floating banner offers **End this save mode**.
 
-- **Multiple time windows**: add / remove pause-resume windows freely; supports midnight-crossing windows (23:00–08:00) and per-weekday filtering;
-- **Automatic pause on schedule**: when the pause time arrives, running tasks are safely "frozen" (their progress is preserved exactly — nothing is interrupted or lost) and resume automatically when the window ends; **if nothing is running, nothing is paused**;
-- **No requests during the window (the saving core)**: inside a pause window the AI sends no new requests to the model service, so **no cost is incurred**; after the window ends (or on disable / end-this-window) everything resumes, with conversation context and in-flight tasks unaffected. **The AI not replying inside a window (including new conversations) is expected** — to resume right away, click the **End this save mode** button (takes effect directly, no AI involved);
-- **Per-model-tier save mode**: decide per model tier which ones pause during windows. The settings panel shows two compact rows — **Official API** (the DeepSeek official API) and **Other API** (EVERY non-official provider: opencode go/zen, relays, SiliconFlow, …) — each with **flash / pro / vision** toggles (vision = `deepseek-v4-flash-vision-exp`), six toggles total. Checked = paused (saving money); unchecked = **exempt** (requests flow even during a window). Defaults: the three official tiers checked, all "other" tiers exempt; your changes are persisted and never reset. Any model whose name carries no flash/pro/vision marker (legacy `chat`/`reasoner`, unknown models, anything else) is always exempt — it can never block your requests;
-- **Global weekday switch**: one row above the window list — 一 ☑️ 二 ☑️ 三 ☑️ 四 ☑️ 五 ☑️ 六 ⬜ 日 ⬜. Saving applies only on the checked days (default **Mon–Fri** — under the 2026-08-23 peak/off-peak rule weekends are off-peak all day, so nothing pauses on Sat/Sun). Composed with each window's own per-weekday filter: both must match for a window to apply;
-- **Statutory holidays (computed + dynamically updated)**: statutory festival days (New Year's Day, Spring Festival Eve + lunar 1/1–1/3, Qingming, Labour Day May 1–2, Dragon Boat lunar 5/5, Mid-Autumn lunar 8/15, National Day Oct 1–3) are calculated from the Chinese lunar calendar and the Qingming solar-term formula for any year from 2025 to 2099, so dates outside the bundled data are still covered offline. The extended days off and adjusted weekend workdays (调休上班日) are updated online from the official annual schedule (holiday-cn JSON mirrors, optional custom source via `holidayUpdateUrl`), cached in `~/.dsh/dsh-save-money-holidays.json` (only the latest two years are kept; older years are trimmed on load/merge and the trimmed cache is rewritten); cached years are never re-fetched — a missing current year is fetched immediately, next year's data is requested only from late December (Dec 21–31), and failed attempts retry every 24 hours plus up to 6 hours of random jitter, at most 7 retries per year (per plugin run), with a random 0–30 s startup delay and at most one year fetched per 60-second check, while `holidayCalendar` is `CN` and `holidayAutoUpdate` is on; a built-in official seed for 2025–2027 remains as fallback. Precedence: custom dates > dynamic schedule > built-in seed > computed statutory days. Statutory holidays never pause even on checked weekdays (`holiday-off`); adjusted workdays count as working days and override the weekday switch and per-window `days`. Settings exposes "Follow China statutory holidays" (on by default), "Auto-update holiday schedule (online)" (on by default), the optional update source, custom holiday / working-day date lists and the sync status. Config fields `holidayCalendar`, `customHolidays`, `customWorkdays`, `holidayAutoUpdate`, `holidayUpdateUrl` are volatile and accepted by `save_money_configure`; `save_money_status` adds `holidaySync` (status, years, updatedAt, source, error);
-- **End this save mode (one-shot, current window only)**: the banner and settings-popover button end the **currently active** pause window only — if paused, tasks resume immediately and the gate opens; if a pause is upcoming, it is cancelled. The window is skipped until its resume time, then the state clears automatically. The **next window (today or later) still takes effect**, and the persistent **Enable** flag is never touched, so you cannot accidentally leave the feature disabled;
-- **UI reminders**: top floating banner (light yellow for upcoming pause / light red for paused, with the **End this save mode** button) + the single persistent session-header entry (next to the Session log, "Save · 🟢 Working" colored status text; click to expand settings), colors follow the state in real time;
-- **Timezone support**: IANA timezone dropdown, browser auto-detection with Beijing time (+8) fallback; UTC projection checked (Beijing 09:00 == UTC 01:00);
-- **One-click DeepSeek preset**: dedupe-append the peak windows (**08:58–12:02, 13:58–18:02**, with a 2-minute boundary margin — pause 2 min early, resume 2 min late); it does **not** auto-enable — your call; legacy no-margin windows are upgraded automatically on one-click;
-- **Persistent profile config**: settings live in the active profile's DSH patch YAML (`cordis.patch.yml` or its home override) and are saved through DSH's `configEditor` service; each profile is isolated, settings survive browser refresh and plugin disable/re-activate, and startup optionally reconciles paused goals. No workspace JSON or pointer file is used;
-- **Account balance display (optional)**: tick "Show balance" in settings and your official DeepSeek account balance appears next to the status text in the header (automatic currency symbol, theme-adaptive color). Off by default. With several model sources configured (official DeepSeek + SiliconFlow, relays, …) the balance **follows the model actually in use**: it is shown while the latest real request runs on the official provider and hidden otherwise (the sampled spend history is kept, so switching back to DeepSeek re-shows the balance immediately);
-- **Spend statistics**: with the balance display enabled, the backend samples the balance every 5 minutes (288 points covering the last 24 hours). Hover the balance to see **how much was spent in the last 1 hour / 10 minutes / 24 hours** (balance increases from top-ups or refunds show as "+amount");
-- **Spend bar chart (last 8 hours, per 10 minutes)**: click the balance to open a chart of the last 48 ten-minute windows. **External-spend attribution** — a window where the balance dropped without any local model activity is marked with a warning color (hover: "no local activity in this window; change may come from elsewhere") instead of being reported as local consumption, so using the same API key from another machine never looks like a one-second spend explosion. **Balance top-ups (recharges / refunds) are never drawn as bars and never stretch the Y axis** — the axis stays spend-only; a hidden top-up window shows a "balance recovered (recharge / refund), not counted in spend analysis" note on hover;
-- **Persistent balance history**: sampled history is saved to `~/.dsh/dsh-save-money-balance.json` (account-level, shared across projects) and survives plugin updates/restarts. The file is keyed by a fingerprint of the API key — **changing the key discards the old history** automatically;
-- **Non-intrusive by design**: no screen lock, no overlay blocking, no user action prevented — only the automatic continuation of goals is paused; manual interaction always flows.
+![Balance and spend bar chart](./screenshot-balance.en.png)
+
+With **Show balance** enabled, the official DeepSeek balance appears next to the status badge. Hover it for recent spend details, or click it for the last-8-hours, 10-minute-bar chart. Warning-colored bars mark balance drops without local model activity; top-ups/refunds are hidden from the chart and never stretch the Y axis.
+
+## Quick start
+
+1. Install the plugin (see [Installation](#installation)), then **fully restart DSH** and **hard-refresh the browser** (Ctrl+Shift+R).
+2. Click **Save · 🟢 Working** in the session header (top right) — or open **Sidebar → Settings → Save-money**.
+3. Click **One-click DeepSeek peak/off-peak savings** to add the two peak windows.
+4. Tick **Enable**, adjust windows, model tiers, weekdays or holiday options as needed, and click **Save**.
+
+## Installation
+
+Use `npx @deepseek-ai/dsh ...` from any directory. If you run DSH from source, run `pnpm dsh ...` *inside* the `deepseek-harness` checkout instead (`dsh` is not on PATH there). Replace `web` with your profile name if different.
+
+### From npm (recommended)
+
+```sh
+npx @deepseek-ai/dsh plugin --profile web add dsh-save-money
+```
+
+Remove it with:
+
+```sh
+npx @deepseek-ai/dsh plugin --profile web remove dsh-save-money
+```
+
+After installing, **fully restart DSH** (Ctrl+C, then start again) and **hard-refresh the browser**. The **Save** status badge appears in the session header.
+
+### From source (bundle tarball)
+
+Requirements: Node.js, npm, and a working DSH installation.
+
+```sh
+git clone https://github.com/Dinosaur-MC/dsh-save-money.git
+cd dsh-save-money
+npm install
+cd plugin
+npm pack                         # produces dsh-save-money-1.7.0.tgz
+npx @deepseek-ai/dsh plugin --profile web add ./dsh-save-money-1.7.0.tgz
+```
+
+If a profile already has the plugin installed, remove it first (or use the upgrade flow below). **A DSH from-source install uses `pnpm dsh plugin --profile web add <absolute path to tgz>` from inside the `deepseek-harness` directory.**
+
+Upgrade after pulling a newer version:
+
+```sh
+cd dsh-save-money && git pull && cd plugin && npm pack
+npx @deepseek-ai/dsh plugin --profile web remove dsh-save-money
+npx @deepseek-ai/dsh plugin --profile web add ./dsh-save-money-1.7.0.tgz
+```
+
+Restart DSH and hard-refresh the browser. Settings live in the active profile patch and survive remove/re-add while that config row remains. The plugin bundle contains both halves: Host logic (scheduling, gate, goal freeze/resume, tools, HTTP endpoints) and browser UI (status badge, banner, settings).
+
+Git installs also work: `npx @deepseek-ai/dsh plugin --profile web add github:Dinosaur-MC/dsh-save-money#<sha>` (requires the `prepare` build and `allowBuilds`; see the [DSH publish guide](https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/develop/basic/publish.md)).
+
+### Quick try with `--patch`
+
+Good for testing a local checkout without installing it into a profile.
+
+1. Build: `npm install && npm run prepare`.
+2. Edit `cordis.patch.yml` and replace `<REPO_ROOT>` with the absolute repository path:
+
+   ```yaml
+   - insert:
+       - id: save-money
+         name: '<REPO_ROOT>/plugin/index.js'
+   ```
+
+3. Start with the overlay: `npx @deepseek-ai/dsh web --patch ./cordis.patch.yml`.
+
+Skip this path if the plugin is already installed via bundle or `link:` — stacking both would register it twice.
+
+### Development: link install + HMR
+
+Linked installs are the development workflow. First remove any bundle install, then:
+
+```sh
+npm run prepare
+npx @deepseek-ai/dsh plugin --profile web add link:<ABS_PATH>/plugin
+```
+
+To let DSH hot-reload build output, add this to `~/.dsh/profiles/web/cordis.patch.yml` (replace `<ABS_PATH>`):
+
+```yaml
+- insert:
+    - id: save-money-hmr
+      name: '@deepseek-ai/cordis-plugin-hmr'
+      config:
+        root: ['<ABS_PATH>/plugin']
+        ignored: ['**/node_modules', '**/.*']
+        debounce: 100
+```
+
+After editing `src/*.ts`, run `npm run prepare`; DSH hot-swaps the plugin in about 0.1 s (look for `[hmr]` logs). Hard-refresh the browser to load client-side changes. New clones also need `npm install` first.
+
+## Configuration
+
+### Config fields
+
+Every runtime setting is declared volatile and is accepted by `save_money_configure` as a partial patch. Defaults:
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `enabled` | `false` | Master switch. |
+| `timezone` | `Asia/Shanghai` | IANA timezone used for wall-clock schedules and displays. |
+| `warnMinutes` | `5` | How many minutes before a window the yellow reminder banner appears. |
+| `windows` | `[]` | Array of `{ pauseAt, resumeAt, days?, timezone? }`; times are `HH:mm`, `days` are ISO weekdays 1–7. Overnight windows are supported. |
+| `reconcileOnStart` | `true` | Reconcile paused goals on startup. |
+| `lang` | `auto` | UI language: `auto`, `zh`, `zh-TW`, `en`, `de`, `fr`, `es`, `it`, `pt`, `ja`, `ko`. |
+| `showBalance` | `false` | Show the official DeepSeek account balance in the session header and sample spend history. |
+| `modelApply` | official tiers `true`, other tiers `false` | Map of `official-flash`, `official-pro`, `official-vision`, `other-flash`, `other-pro`, `other-vision`. Checked = pause that tier inside windows. |
+| `activeDays` | `[1,2,3,4,5]` | Global weekday switch (ISO 1–7). Empty array = never pause. Composed with each window's `days` (both must match). |
+| `holidayCalendar` | `"CN"` | `"CN"` follows China statutory holidays and adjusted workdays; `"none"` disables holiday handling. |
+| `customHolidays` | `[]` | Extra `YYYY-MM-DD` days off; they never pause and override other sources. |
+| `customWorkdays` | `[]` | Extra `YYYY-MM-DD` working days; override `activeDays` and per-window `days`. |
+| `holidayAutoUpdate` | `true` | Download the yearly official holiday schedule and cache it. |
+| `holidayUpdateUrl` | `""` | Optional http(s) URL template using `{year}` for holiday-cn-style JSON; empty uses built-in mirrors. A URL without `{year}` is only used for the current year. |
+
+Invalid dates, a date listed in both custom lists, invalid URLs, bad timezones and malformed windows are rejected by validation.
+
+### Statutory holidays
+
+With `holidayCalendar: "CN"` (default):
+
+- **Computed festivals** for 2025–2099: New Year's Day, Spring Festival Eve + lunar 1/1–1/3, Qingming, Labour Day (May 1–2), Dragon Boat (lunar 5/5), Mid-Autumn (lunar 8/15), National Day (Oct 1–3).
+- **Precedence**, highest first: custom dates > downloaded official schedule > built-in 2025–2027 seed > computed festival days.
+- Statutory holidays **never pause**, even on checked weekdays or a window that includes that day (state reason `holiday-off`). **Adjusted workdays** (调休上班日) count as working days and override both `activeDays` and per-window `days`.
+- Custom dates override everything; custom holidays win over custom workdays if the same date appears in both (validation rejects such duplicates anyway).
+
+Online schedule sync (`holidayAutoUpdate`, default on):
+
+- Data comes from the holiday-cn JSON mirrors; use `holidayUpdateUrl` for your own `{year}` template.
+- Cache: `~/.dsh/dsh-save-money-holidays.json`. At most the latest **two years** are kept; older years are trimmed on load/merge and the trimmed cache is rewritten.
+- Cached years are never re-fetched. A missing current year is fetched immediately; next year's data is requested only from **Dec 21–31**. A failed attempt retries after **24 hours + 0–6 hours of random jitter**, up to **7 retries per year** per plugin run. Startup sync is delayed by **0–30 seconds**, and each 60-second check fetches at most one due year.
+- Sync status is shown in settings and in `save_money_status.holidaySync` (`status`, `years`, `updatedAt`, `source`, `error`). Failures keep the built-in seed and computed festivals in effect.
+
+### Persistence and local data
+
+- **Configuration** lives in the active profile's DSH patch — the plugin row in `~/.dsh/profiles/<profile>/cordis.patch.yml` (or `~/.dsh/cordis.patch.yml` when a home override owns the row). The UI applies changes immediately, coalesces rapid edits and writes through DSH's `configEditor`. Every field is volatile, so updates do not remount the plugin — timers, routes and in-memory pause state stay alive. Failures roll the UI back to Host state and show the error.
+- **No configEditor?** The plugin still runs from the row config/defaults (`configEditorAvailable: false`, `configPath: null`), but configure requests return `{ ok: false, error }`.
+- **Legacy files** `save-money.config.json` and `~/.dsh/save-money-config-path.json` are no longer read or written. Re-apply settings once in the UI or via `save_money_configure`.
+- **Rows added by a home patch or command-line overlay** cannot be edited through `configEditor` (a DSH limitation); the editor returns an error and the patch stays unchanged.
+- **Balance history**: `~/.dsh/dsh-save-money-balance.json` — account-level, shared across projects, keyed by an API-key fingerprint (changing the key discards the old history), sampled every 5 minutes (288 points for 24 hours).
 
 ## How it works
 
@@ -58,276 +191,55 @@ stateDiagram-v2
     Paused --> Disabled : uncheck "Enable"
 ```
 
-- When a pause window starts, running tasks are frozen (progress preserved) and the AI stops replying — that is normal: the machine is saving you money. Everything resumes automatically when the window ends;
-- See the yellow "pause in X min" banner but don't want to pause right now? Click **End this save mode** to cancel this window only;
-- Paused and want to continue immediately? Click **End this save mode** (red button) — it resumes right away, skips only the current window, and never turns off **Enable**: the next window (today or later) still saves money as usual. If you ever want every window to take effect again, uncheck and re-check **Enable**.
-
----
-
-## Install
-
-The official DSH plugin form is a **module exporting `apply` + cordis.yml mounting** (see the [DSH official tutorial](https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/develop/basic/index.md)). You can install from **npm** (one command, recommended) or build from this repository (three options below: `--patch` quick try, distributable bundle, or the link + HMR development workflow). Every official form ships the **full plugin**: Host logic (scheduling, gate, goal freeze, tools, HTTP endpoints) **and** the browser UI (status text, banner, settings page), which loads automatically — no AI-assisted setup needed.
-
-### Install from npm (recommended)
-
-The plugin is published to npm — one command installs it into your Web profile:
-
-#### First-time install
-
-```sh
-npx @deepseek-ai/dsh plugin --profile web add dsh-save-money
-```
-
-#### Remove
-
-```sh
-npx @deepseek-ai/dsh plugin --profile web remove dsh-save-money
-```
-
-After installing, **fully restart DSH** (Ctrl+C, start again) and **hard-refresh the browser** (Ctrl+Shift+R) — the "Save" status text appears top-right in the session header.
-
-### Source install (build from this repo)
-
-Using `~/app/` as an example directory (each step assumes the previous one succeeded):
-
-```sh
-cd ~/app/
-
-git clone https://github.com/zhu168/dsh-save-money.git
-
-cd dsh-save-money
-npm install
-
-cd plugin
-npm pack                    # runs the build automatically; produces the plugin tarball
-
-ls                          # check the tarball name, e.g. dsh-save-money-1.7.0.tgz
-
-cd ~/app/deepseek-harness   # change to your harness directory (clone it first if missing — see "0." below)
-
-pnpm dsh plugin --profile web remove dsh-save-money   # only if you installed it before; skip if you haven't
-
-pnpm dsh plugin --profile web add ../dsh-save-money/plugin/dsh-save-money-1.7.0.tgz   # use the name from `ls` above
-
-pnpm dsh --profile web      # starts DeepSeek Harness — the plugin appears top-right in the session header
-```
-
-> Two notes: ① the tarball name on the `add` line must match what `ls` printed (`1.4.0` is just an example); ② if your harness runs via npx, replace every `pnpm dsh` above with `npx @deepseek-ai/dsh` (install commands too).
-
-### 0. Run DSH itself first
-
-The plugin runs inside DSH, so DSH must run before anything below. Two ways:
-
-**A. Installed CLI** (easiest, needs Node.js):
-
-```sh
-npx @deepseek-ai/dsh web        # starts the Web UI at http://127.0.0.1:3080
-```
-
-**B. From source** (e.g. on a Raspberry Pi; `dsh` is NOT a global command — you must run `pnpm dsh` **inside** the checked-out `deepseek-harness` directory):
-
-```sh
-git clone https://github.com/deepseek-ai/deepseek-harness.git
-cd deepseek-harness
-pnpm install
-pnpm run build
-pnpm dsh web                    # inside this directory only
-```
-
-> In source mode, never type bare `dsh ...` — it is not on PATH (`command not found: dsh`). Use `pnpm dsh ...` from the `deepseek-harness` directory, or `./node_modules/.bin/dsh ...`.
-
-### Path 1: `--patch` quick try (official, loads local source)
-
-Good for trying the plugin on the same machine where you keep this repository.
-
-1. (Optional) Rebuild the latest plugin module — a fresh clone needs the build deps first:
-
-   ```sh
-   npm install          # first clone: installs typescript and friends
-   npm run prepare      # one step: src/*.ts -> dist/*.js -> plugin/index.js + plugin/client.js
-   ```
-
-2. Edit `cordis.patch.yml`, replacing `<REPO_ROOT>` with the repository's absolute path (it is the only placeholder in the file — use your editor's "replace all"):
-
-   ```yaml
-   - insert:
-       - id: save-money
-         name: '<REPO_ROOT>/plugin/index.js'
-   ```
-
-   Examples — Windows: `name: 'D:/git/github/dsh-save-money/plugin/index.js'`; Linux / macOS / Pi: `name: '/home/pi/dsh-save-money/plugin/index.js'`.
-
-   > If your profile already has the plugin installed via bundle / link, skip Path 1 (stacking `--patch` would register the plugin twice).
-
-3. Start with the overlay:
-
-   ```sh
-   dsh web --patch ./cordis.patch.yml               # globally installed dsh
-   npx @deepseek-ai/dsh web --patch ./cordis.patch.yml  # npx-launched (Step 0, option A)
-   # from source: pnpm dsh web --patch ./cordis.patch.yml
-   ```
-
-4. Open the browser at the printed URL (default http://127.0.0.1:3080) — the "Save" status text appears in the session header top-right. No extra step needed.
-
-### Path 2: bundle + `dsh plugin add` (official, distributable — recommended for another machine / the Pi)
-
-The bundle is a small `.tgz` that you build once and install anywhere. **You do not clone this repository on the target machine** — DSH installs the plugin into its own profile (`~/.dsh/profiles/web/node_modules/`).
-
-**Step 1 — build & pack the bundle** (on any machine with this repository):
-
-```sh
-cd dsh-save-money
-npm install             # first clone only (typescript dev dependency)
-cd plugin
-npm pack                # runs the prepare build automatically; produces dsh-save-money-1.7.0.tgz
-```
-
-`plugin/` is the standard bundle layout: `package.json` declares `dsh.bundle.patch` + `dsh.client`, `cordis.patch.yml` inserts the plugin row, `index.js` is the Host module and `client.js` the browser UI bundle.
-
-**Step 2 — copy the tgz to the target machine** (scp / USB stick / however you move files; run this on the build machine, **one directory above** the repository, adjusting the path to yours):
-
-```sh
-scp dsh-save-money/plugin/dsh-save-money-1.7.0.tgz pi@<pi-ip>:~/
-```
-
-**Step 3 — install into a profile** (on the target machine; first run initializes the profile with `@deepseek-ai/dsh-base`):
-
-```sh
-# DSH run from source (inside the deepseek-harness directory):
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
-# npx-launched (Step 0, option A) or globally installed dsh: works from any directory
-npx @deepseek-ai/dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
-```
-
-> Both commands do the same thing: install the tgz into `~/.dsh/profiles/web/node_modules/`. Use whichever matches how you start DSH.
-
-Git install also works: `dsh plugin --profile web add github:you/dsh-save-money#<sha>` (git install requires `prepare` builds and `allowBuilds`, see the [DSH publish tutorial](https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/develop/basic/publish.md)).
-
-**Step 4 — verify the layer mounted, then start** (fully restart DSH, don't just refresh the page):
-
-```sh
-pnpm dsh --profile web --dump-config   # the output should show a dsh-save-money layer (its plugin rows)
-pnpm dsh --profile web                 # Ctrl+C to stop an already-running instance first
-```
-
-**Step 5 — open the browser** at http://127.0.0.1:3080 and **hard-refresh** (Ctrl+Shift+R). The "Save" status text appears in the session header; click it for the settings. You can also confirm the plugin is live from a conversation (`save_money_status`).
-
-**Upgrading to a newer version** (e.g. 1.3.0 → 1.4.0):
-
-> The commands below use `pnpm dsh`; if you launched DSH via npx, replace `pnpm dsh` with `npx @deepseek-ai/dsh`.
-
-```sh
-# on the build machine:
-cd dsh-save-money && git pull && cd plugin && npm pack    # fresh dsh-save-money-<new>.tgz
-scp dsh-save-money/plugin/dsh-save-money-1.7.0.tgz pi@<pi-ip>:~/
-
-# on the target:
-pnpm dsh plugin --profile web remove dsh-save-money
-pnpm dsh plugin --profile web add ~/dsh-save-money-1.7.0.tgz
-pnpm dsh --profile web                # restart, then hard-refresh the browser
-```
-
-Your settings live in the active profile's patch (per profile); they survive removing/re-adding the plugin as long as the profile patch keeps its config row. The old `save-money.config.json` / `~/.dsh/save-money-config-path.json` files are no longer read or written.
-
-**Uninstalling:**
-
-```sh
-pnpm dsh plugin --profile web remove dsh-save-money
-```
-
-### Path 3: development workflow (what this repository actually uses: link install + HMR hot reload)
-
-Changes take effect immediately — **no DSH restart** and no tgz needed. This is the form used while developing the plugin: `dsh plugin add link:` links the `plugin/` directory straight into the profile, and a `cordis-plugin-hmr` hot-reload plugin watches the build output. Save the source → `npm run prepare` → the running DSH hot-swaps the new plugin; hard-refresh the browser to see the client UI.
-
-**One-time setup (on the development machine):**
-
-1. Build and link-install:
-
-   ```sh
-   cd dsh-save-money
-   npm run prepare                          # src/*.ts -> plugin/index.js + plugin/client.js
-   pnpm dsh plugin --profile web add link:D:/git/github/dsh-save-money/plugin   # use your repository's absolute path
-   ```
-
-2. Configure hot reload: edit `~/.dsh/profiles/web/cordis.patch.yml` (create it if missing) and replace `root` with your repository's `plugin` directory absolute path:
-
-   ```yaml
-   - insert:
-       - id: save-money-hmr
-         name: '@deepseek-ai/cordis-plugin-hmr'
-         config:
-           root: ['D:/git/github/dsh-save-money/plugin']
-           ignored: ['**/node_modules', '**/.*']
-           debounce: 100
-   ```
-
-3. Start DSH (`pnpm dsh web` / `npx @deepseek-ai/dsh web`) and open the browser (default http://127.0.0.1:3080).
-
-**Daily dev loop:**
-
-```sh
-# after editing src/*.ts, run once:
-npm run prepare        # rebuild -> writes plugin/index.js + plugin/client.js
-```
-
-DSH hot-replaces the plugin within ~0.1s (look for `[hmr]` logs in the terminal) — **no restart**; **hard-refresh the browser (Ctrl+Shift+R)** to see client-side changes.
-
-> Note: `link:` and the Path 2 bundle install are mutually exclusive — if you installed the bundle before, run `pnpm dsh plugin --profile web remove dsh-save-money` first, then `add link:`.
-
-### Config persistence (all forms)
-
-Settings are stored **in the active profile's DSH patch** — the row config in `~/.dsh/profiles/<profile>/cordis.patch.yml` (or the shared home patch `~/.dsh/cordis.patch.yml` when a home override owns the row). DSH's base bundle provides the optional `configEditor` service:
-
-- **Read**: Loader validates this plugin's row config against the exported schemastery `Config` schema (filling defaults), then passes volatile references to `apply(ctx, config)`. The plugin reads their current values for each operation; semantic checks (IANA timezone, window overlap, weekday ranges, holiday date format and duplicates, ...) stay in the config controller.
-- **Write**: the UI applies each change immediately and coalesces rapid edits (120 ms window, serialized background queue) before persisting with `ctx.configEditor.edit(entry, ...)`, which atomically updates the active profile's patch. Every runtime field is declared `.volatile()`, so the Loader commits new values into the running plugin's stable references and emits `loader/volatile-update` instead of remounting the plugin — timers, `/save-money/*` routes and in-memory pause/end-window state stay alive. The Host immediately re-evaluates the request gate and goal freeze/unfreeze state (including unfreezing when disabled). Short 404/405/network gaps from other reload causes are still retried with backoff before a save is considered failed. Unchanged values skip the save entirely; a failed validation/save rolls the UI back to the Host state and shows the error in the settings panel. A failed validation or an unavailable row/editor never claims success.
-- **Isolation**: profiles use their own patch and `documentPath`; there is no shared pointer file. Deleting the plugin's config entry from the profile patch resets its settings.
-- **No configEditor?** The plugin still loads and runs from the row config/defaults (`configEditorAvailable: false`, `configPath: null` in `save_money_status`), but configure requests return `{ ok: false, error }` instead of pretending to save.
-- **Legacy files**: `save-money.config.json` and `~/.dsh/save-money-config-path.json` are **no longer read or written** and cannot affect the running plugin. There is no automatic JSON→patch migration (to keep profiles isolated); re-apply your settings once in the settings page or via `save_money_configure`.
-- **Diagnostics**: `save_money_status` reports the real profile patch path in `configPath` and its directory in `configDir` (or `null` when `configEditor` is unavailable), plus `instanceId` (stable across volatile config updates) and `configVolatile` (whether the Loader-supplied config uses volatile references).
-- **Non-editable rows**: a row added by a home patch or a command-line overlay is not editable through `configEditor` (DSH limitation); configure returns the editor's error and leaves the patch unchanged.
-
-### Troubleshooting
-
-| Symptom | Cause & fix |
-| --- | --- |
-| `zsh: command not found: dsh` / `dsh: command not found` | You are running DSH from source — `dsh` is only available inside the `deepseek-harness` directory as `pnpm dsh ...` (or `./node_modules/.bin/dsh`). Never use bare `dsh` outside it. |
-| Plugin fails to load with `ReferenceError: harness is not defined` | You are running a build older than **v1.2.2** — the official form was fixed in v1.2.2. Rebuild (`npm run prepare`), re-pack, reinstall, and restart. |
-| Installed but no status text / banner / settings page | Fully restart DSH (Ctrl+C, start again) and **hard-refresh** the browser (Ctrl+Shift+R) — the Client half is discovered at startup. If it still does not appear, you are running a build older than **v1.2.4** — upgrade. |
-| UI shows but the **Enable checkbox (and other settings) do nothing** | You are running a build older than **v1.2.5** — the plugin used to start before the Web server was ready, so UI requests could not reach it. Upgrade to ≥ v1.2.5 and restart. |
-| Where is my config file? | In the active profile's patch, shown by `save_money_status` as `configPath` / `configDir` (usually `~/.dsh/profiles/<profile>/cordis.patch.yml`; a home override may live in `~/.dsh/cordis.patch.yml`). Old `save-money.config.json` / pointer files are ignored. |
-
----
-
-## Quick start
-
-> The steps below apply to every install form — Path 1 / Path 2 / Path 3 all ship the same settings UI. You can also configure through the tools in a conversation (`save_money_configure`, `save_money_status`).
-
-1. After install and activation, click the **"Save · 🟢 Working"** status text in the top-right of the session header (next to the Session log) to open settings (the single persistent entry); or use the **system settings page** (sidebar → Settings → **Save-money**);
-2. Click **One-click DeepSeek peak/off-peak savings** → the peak windows are added automatically (**08:58–12:02, 13:58–18:02** Beijing time, with the 2-minute boundary margin);
-3. **Check "Enable"** (the one-click does not auto-enable);
-4. Save the window settings — the plugin starts watching: tasks pause automatically at the window start and resume when it ends.
-
-### Entries
-
-| Entry | Where |
-| --- | --- |
-| Status text (single persistent entry) | Session header top-right (next to the Session log) "Save · 🟢 Working", click to open the settings popover |
-| System settings page | Sidebar → Settings → Save-money |
-| Floating banner | Top capsule when a pause is upcoming / active + **End this save mode** button (one-shot: ends only the current window, future windows unaffected) |
-
-### Dynamic tools (Host)
+- When a pause window starts, running tasks are frozen (progress preserved) and the AI stops replying. **No new model requests are sent during the window**, so no cost is incurred. This is expected — the machine is saving money. Everything resumes automatically when the window ends.
+- Want to continue inside a window? Click **End this save mode** in the banner or settings popover. It cancels/ends only the current window (or calls `save_money_end_window`). The persistent Enable flag is never changed, and the next window still applies.
+- Nothing running? Nothing is paused, and manual interaction always flows — only automatic goal continuation is paused.
+
+## Tools
 
 | Tool | Purpose |
 | --- | --- |
-| `save_money_status` | Query state / **gate state (gate: open\|closed)** / window / pause record / UTC projection |
-| `save_money_configure` | Configure (enabled / timezone / warnMinutes / windows) |
-| `save_money_end_window` | End save mode for the currently active window only (one-shot, in-memory): resume now / cancel the upcoming pause; next windows still take effect |
-| `save_money_debug_tick` | Dev tool: manually advance the state machine |
+| `save_money_status` | Current state, gate state, windows, pause record, UTC projection, holiday sync and full config. |
+| `save_money_configure` | Apply a partial config patch (all fields in [Config fields](#config-fields)); validates and persists through `configEditor`. |
+| `save_money_end_window` | One-shot, in-memory end of the current window: resume now or cancel an upcoming pause; future windows still apply. |
+| `save_money_debug_tick` | Development tool: advance the state machine one tick. |
 
----
+## Troubleshooting
 
-## Docs & License
+| Symptom | Cause and fix |
+| --- | --- |
+| AI does not reply inside a window | Expected: requests are gated while saving. Click **End this save mode** to resume now, or wait for the window to end. |
+| Installed, but no **Save** badge appears | Fully restart DSH (not just reload the page) and hard-refresh the browser. Confirm you are running v1.7.0+; check `save_money_status` from a conversation. |
+| Settings do not save / controls have no effect | Check `save_money_status`: `configEditorAvailable` must be true and the row must be editable (rows from a home patch or `--patch` overlay are not). Update to v1.7.0+; older builds predate the profile `configEditor` integration. |
+| `dsh: command not found` | You are running DSH from source. Use `pnpm dsh ...` (or `./node_modules/.bin/dsh ...`) inside the `deepseek-harness` directory, or use `npx @deepseek-ai/dsh ...`. |
+| Where is the config file? | In the active profile patch; `save_money_status` reports the exact `configPath` / `configDir`. Old `save-money.config.json` / pointer files are ignored. |
+| Holiday schedule did not update | Check network/proxy, `holidayAutoUpdate`, `holidayUpdateUrl` and `save_money_status.holidaySync.error`. Built-in 2025–2027 data and computed festivals remain available offline. |
 
-- **Repository layout**: `src/` holds the TypeScript plugin sources (single source of truth, every file ≤ 400 lines): `core.ts` / `state.ts` / `config.ts` (pure logic: time helpers, state machine, config controller), `balance-history.ts` / `balance-bars.ts` / `balance-host.ts` / `balance-client.ts` (balance history, model classification + spend bars, balance transport, balance UI helpers), `host-goals.ts` / `gate.ts` / `balance-tracker.ts` / `host-http.ts` / `host-tools.ts` (host sub-modules wired by `host.ts`), `i18n/*` (10 locale dictionaries + aggregator), `ui/*` (client components wired by `client.ts`). `tests/` (unit tests, `npm test`), `scripts/build.js` (TS → JS plugin bodies), `scripts/typecheck.js` (type check), `scripts/make-plugin.js` (official bundle generator), `plugin/` (bundle: `package.json` + `cordis.patch.yml` + `index.js` + `client.js`), `cordis.patch.yml` (quick-try overlay), `package.json` / `tsconfig.json` (build & type config), `dist/` (build output, gitignored); settings live in the profile patch, not in a workspace JSON file
-- **i18n**: UI strings live in `src/i18n/*` — one dictionary per language (`zh.ts`, `zh-TW.ts`, `en.ts`, `de.ts`, `fr.ts`, `es.ts`, `it.ts`, `pt.ts`, `ja.ts`, `ko.ts`); the language is auto-detected from the browser locale, manually selectable (Auto + 10), and the choice persists in the config
-- **License**: MIT (see [`LICENSE`](./LICENSE))
+## Development
+
+Requirements: Node.js 20+ and npm.
+
+```sh
+npm install
+npm run typecheck       # type-check src/*.ts
+npm test                # builds plugin/ + runs unit tests
+npm run prepare         # src/*.ts -> dist/*.js -> plugin/index.js + plugin/client.js
+```
+
+Project layout:
+
+| Path | Contents |
+| --- | --- |
+| `src/` | TypeScript plugin sources: `core.ts` / `state.ts` / `config.ts` (pure logic), `holidays.ts` / `holiday-sync.ts` (holiday computation and sync), balance modules, `host*.ts`, `client.ts`, `i18n/*` (10 locales + auto-detect), `ui/*` (settings, header popup, banner, chart). |
+| `tests/` | Node test suite (`node --test`). |
+| `scripts/` | `build.js` (TS → plugin bodies), `typecheck.js`, `make-plugin.js` (official bundle), `release.js`. |
+| `plugin/` | Distributable bundle: `package.json`, `cordis.patch.yml`, generated `index.js`, `client.js`, `schema.js`. |
+| `dist/` | Build output, gitignored. |
+
+Settings are stored in the active profile patch — never in a workspace JSON file. UI strings live in `src/i18n/*.ts`; add new keys to `types.ts` and all dictionaries.
+
+## Credits and license
+
+- **Original project**: [zhu168/dsh-save-money](https://github.com/zhu168/dsh-save-money) by happy.cat. **This fork**: [Dinosaur-MC/dsh-save-money](https://github.com/Dinosaur-MC/dsh-save-money).
+- **Holiday data**: lunar month table from [solarlunar](https://github.com/yize/solarlunar) (ISC, Copyright (c) 2015 yize); annual schedule JSON from [holiday-cn](https://github.com/NateScarlet/holiday-cn) (MIT, Copyright (c) 2019 NateScarlet), generated from State Council notices.
+- **License**: MIT — see [LICENSE](./LICENSE). Full third-party license texts are in [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).
