@@ -77,14 +77,55 @@ test('state: holidayCalendar none keeps the weekday window on a CN holiday', () 
   assert.equal(st.name, 'PAUSED')
 })
 
-test('state: CN adjusted workday overrides the weekday switch and window days', () => {
+test('state: a CN Saturday makeup day is off-peak even when Saturday is selected', () => {
+  const win = { ...base, windows: [{ pauseAt: '09:00', resumeAt: '12:00', days: [6] }] }
+  const st = computeRawState(satMakeup10, { ...win, activeDays: [6], holidayCalendar: 'CN' })
+  assert.deepEqual(st, { name: 'NORMAL', reason: 'weekday-off' })
+})
+
+test('state: a downloaded Sunday makeup day does not override the weekday filters', () => {
+  const sunday = new Date('2027-02-14T02:00:00Z')
   const win = { ...base, windows: [{ pauseAt: '09:00', resumeAt: '12:00', days: [1, 2, 3, 4, 5] }] }
-  const st = computeRawState(satMakeup10, { ...win, activeDays: [1, 2, 3, 4, 5], holidayCalendar: 'CN' })
-  assert.equal(st.name, 'PAUSED')
-  // Without the holiday calendar the same Saturday is still weekday-off.
-  const off = computeRawState(satMakeup10, { ...win, activeDays: [1, 2, 3, 4, 5], holidayCalendar: 'none' })
-  assert.equal(off.name, 'NORMAL')
-  assert.equal(off.reason, 'weekday-off')
+  const st = computeRawState(sunday, {
+    ...win, activeDays: [1, 2, 3, 4, 5], holidayCalendar: 'CN',
+    dynamicWorkdays: { '2027-02-14': '春节调休' },
+  })
+  assert.deepEqual(st, { name: 'NORMAL', reason: 'weekday-off' })
+})
+
+test('state: upcoming CN weekend makeup day does not produce a warning', () => {
+  const friday = new Date('2027-05-07T15:58:00Z') // Fri 23:58 in Beijing
+  const st = computeRawState(friday, {
+    ...base, holidayCalendar: 'CN', activeDays: [1, 2, 3, 4, 5],
+    windows: [{ pauseAt: '00:01', resumeAt: '01:00', days: [1, 2, 3, 4, 5] }],
+  })
+  assert.deepEqual(st, { name: 'NORMAL', reason: 'no-window' })
+})
+
+test('state: CN dates follow Beijing even when the scheduler is still on Friday', () => {
+  const at = new Date('2027-05-07T16:01:00Z') // Sat 00:01 Beijing, Fri 16:01 UTC
+  const st = computeRawState(at, {
+    ...base, holidayCalendar: 'CN', timezone: 'UTC', activeDays: [5],
+    windows: [{ pauseAt: '16:00', resumeAt: '17:00' }],
+  })
+  assert.deepEqual(st, { name: 'NORMAL', reason: 'weekday-off' })
+})
+
+test('state: converts a future window start to Beijing before warning', () => {
+  const at = new Date('2027-05-07T15:58:00Z') // Fri 23:58 Beijing, Fri 15:58 UTC
+  const st = computeRawState(at, {
+    ...base, holidayCalendar: 'CN', activeDays: [5],
+    windows: [{ pauseAt: '16:01', resumeAt: '17:00', timezone: 'UTC' }],
+  })
+  assert.deepEqual(st, { name: 'NORMAL', reason: 'no-window' })
+})
+
+test('state: calendar none preserves window-local weekday filtering in warnings', () => {
+  const st = computeRawState(new Date('2027-05-07T15:58:00Z'), {
+    ...base, holidayCalendar: 'none', timezone: 'UTC', activeDays: [5],
+    windows: [{ pauseAt: '00:01', resumeAt: '00:40', days: [6], timezone: 'Asia/Shanghai' }],
+  })
+  assert.deepEqual(st, { name: 'NORMAL', reason: 'no-window' })
 })
 
 test('state: custom holidays/workdays override built-in and weekday rules', () => {
@@ -97,6 +138,11 @@ test('state: custom holidays/workdays override built-in and weekday rules', () =
     ...base, activeDays: [1, 2], holidayCalendar: 'none', customWorkdays: ['2026-08-22'],
   })
   assert.equal(customOn.name, 'PAUSED')
+  const customMakeup = computeRawState(satMakeup10, {
+    ...base, activeDays: [1], holidayCalendar: 'CN', customWorkdays: ['2026-10-10'],
+    windows: [{ pauseAt: '09:00', resumeAt: '12:00', days: [1] }],
+  })
+  assert.equal(customMakeup.name, 'PAUSED')
   // Custom holiday beats a built-in adjusted workday.
   const override = computeRawState(satMakeup10, {
     ...base, activeDays: [1, 2, 3, 4, 5], holidayCalendar: 'CN', customHolidays: ['2026-10-10'],

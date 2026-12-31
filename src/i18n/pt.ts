@@ -62,7 +62,7 @@ modelApplyHint: 'Modelos não reconhecidos ou não listados (ex. outros terceiro
   weekdaySun: 'Dom',
   holidayTitle: 'Feriados legais',
   holidayCnToggle: 'Seguir feriados legais da China',
-  holidayHint: 'Os feriados legais são calculados pelo calendário lunar e Qingming; os dias livres estendidos e os dias úteis compensados são obtidos online e armazenados em cache (integrado 2025–2027).',
+  holidayHint: 'Os feriados legais são calculados pelo calendário lunar e Qingming; os dias livres estendidos e os dias úteis compensados são obtidos online e armazenados em cache (integrado 2025–2027). No modo CN, os fins de semana continuam fora de pico pelo horário de Pequim, mesmo com compensação de trabalho.',
   holidayAutoUpdate: 'Atualizar automaticamente o calendário de feriados (online)',
   holidayUpdateUrl: 'Fonte de atualização',
   holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vazio = espelhos integrados)',

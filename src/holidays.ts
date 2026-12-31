@@ -307,13 +307,14 @@ export function statutoryHolidaysForYear(year: number): Record<string, string> {
 /**
  * Classify one YYYY-MM-DD date. Precedence: custom holidays, custom workdays,
  * built-in CN calendar (when holidayCalendar === 'CN'), then normal weekday
- * handling by the caller.
+ * handling by the caller. The official date may differ from the configured-zone
+ * date used for custom overrides.
  */
-export function classifyDay(date: string, input: HolidayConfigInput): DayInfo {
-  if (Array.isArray(input.customHolidays) && input.customHolidays.includes(date)) {
+export function classifyDay(customDate: string, input: HolidayConfigInput, date = customDate): DayInfo {
+  if (Array.isArray(input.customHolidays) && input.customHolidays.includes(customDate)) {
     return { kind: 'holiday', name: '自定义节假日', source: 'custom' }
   }
-  if (Array.isArray(input.customWorkdays) && input.customWorkdays.includes(date)) {
+  if (Array.isArray(input.customWorkdays) && input.customWorkdays.includes(customDate)) {
     return { kind: 'workday', name: '自定义调休上班日', source: 'custom' }
   }
   if (input.holidayCalendar === 'CN') {

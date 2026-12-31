@@ -102,7 +102,7 @@ function parseHHMM(s) {
 function dowNum(wd) { return wd === 0 ? 7 : wd; }
 /**
  * True when the window is active at the given wall-clock time. `ignoreDays`
- * lets a statutory adjusted workday (调休上班日) override the weekly filter.
+ * lets an explicit custom workday override the weekly filter.
  */
 function windowMatchesAt(w, wc, ignoreDays) {
     if (!ignoreDays && w.days && w.days.length && !w.days.includes(dowNum(wc.weekday)))
@@ -120,12 +120,18 @@ function windowMatchesAt(w, wc, ignoreDays) {
  * `dayAllowed` (optional) decides whether a future date may run the window;
  * the caller uses it for the global weekday switch, holidays and adjusted
  * workdays. Without it only the window's own `days` filter applies.
+ * `maxMinutesAhead` skips candidates too far away before classifying dates.
  */
-function nextPause(w, tz, wc, dayAllowed) {
+function nextPause(w, tz, wc, dayAllowed, maxMinutesAhead = Infinity) {
     const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt);
     if (p === null || r === null || p === r)
         return null;
     for (let off = 0; off <= 60; off++) {
+        const delta = off * 1440 + p - wc.minutes;
+        if (delta <= 0)
+            continue;
+        if (delta > maxMinutesAhead)
+            return null;
         const d = new Date(Date.UTC(wc.y, wc.mo - 1, wc.d + off));
         const day = {
             y: d.getUTCFullYear(),
@@ -139,11 +145,6 @@ function nextPause(w, tz, wc, dayAllowed) {
                 continue;
         }
         else if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday))) {
-            continue;
-        }
-        if (off === 0) {
-            if (p > wc.minutes)
-                return { dayOffset: 0, minutes: p };
             continue;
         }
         return { dayOffset: off, minutes: p };
@@ -639,7 +640,7 @@ const zh = {
     weekdaySun: '日',
     holidayTitle: '法定节假日',
     holidayCnToggle: '按中国法定节假日与调休',
-    holidayHint: '法定节假日按农历与清明节气计算；放假调休与补班日联网更新并缓存（内置 2025–2027）。',
+    holidayHint: '法定节假日按农历与清明节气计算；放假调休与补班日联网更新并缓存（内置 2025–2027）。启用中国节假日规则时，按北京时间判定；周末即使补班也不自动暂停。',
     holidayAutoUpdate: '自动更新节假日安排（联网）',
     holidayUpdateUrl: '更新源',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json（留空用内置源）',
@@ -725,7 +726,7 @@ const en = {
     weekdaySun: 'Su',
     holidayTitle: 'Statutory holidays',
     holidayCnToggle: 'Follow China statutory holidays',
-    holidayHint: 'Statutory festival days are computed from the lunar calendar and Qingming; extended days off and adjusted workdays are fetched online and cached (built-in 2025–2027).',
+    holidayHint: 'Statutory festival days are computed from the lunar calendar and Qingming; extended days off and adjusted workdays are fetched online and cached (built-in 2025–2027). In CN mode, Beijing weekends remain off-peak, including makeup workdays.',
     holidayAutoUpdate: 'Auto-update holiday schedule (online)',
     holidayUpdateUrl: 'Update source',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json (blank = built-in mirrors)',
@@ -811,7 +812,7 @@ const de = {
     weekdaySun: 'So',
     holidayTitle: 'Gesetzliche Feiertage',
     holidayCnToggle: 'Chinesischen gesetzlichen Feiertagen folgen',
-    holidayHint: 'Gesetzliche Feiertage werden aus dem Mondkalender und Qingming berechnet; verlängerte freie Tage und verschobene Arbeitstage werden online geladen und zwischengespeichert (eingebaut 2025–2027).',
+    holidayHint: 'Gesetzliche Feiertage werden aus dem Mondkalender und Qingming berechnet; verlängerte freie Tage und verschobene Arbeitstage werden online geladen und zwischengespeichert (eingebaut 2025–2027). Im CN-Modus bleiben Wochenenden nach Pekinger Zeit auch bei nachgeholter Arbeit in der Nebenzeit.',
     holidayAutoUpdate: 'Feiertagsplan automatisch aktualisieren (online)',
     holidayUpdateUrl: 'Update-Quelle',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json (leer = eingebaute Quellen)',
@@ -897,7 +898,7 @@ const fr = {
     weekdaySun: 'Di',
     holidayTitle: 'Jours fériés légaux',
     holidayCnToggle: 'Suivre les jours fériés légaux chinois',
-    holidayHint: 'Les jours fériés légaux sont calculés à partir du calendrier lunaire et de Qingming ; les jours de repos prolongés et les jours travaillés reportés sont récupérés en ligne et mis en cache (intégré 2025–2027).',
+    holidayHint: 'Les jours fériés légaux sont calculés à partir du calendrier lunaire et de Qingming ; les jours de repos prolongés et les jours travaillés reportés sont récupérés en ligne et mis en cache (intégré 2025–2027). En mode CN, les week-ends restent en heures creuses à l’heure de Pékin, même s’ils sont travaillés.',
     holidayAutoUpdate: 'Mettre à jour le calendrier des jours fériés (en ligne)',
     holidayUpdateUrl: 'Source de mise à jour',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vide = miroirs intégrés)',
@@ -983,7 +984,7 @@ const es = {
     weekdaySun: 'Do',
     holidayTitle: 'Días festivos legales',
     holidayCnToggle: 'Seguir los festivos legales de China',
-    holidayHint: 'Los días festivos legales se calculan con el calendario lunar y Qingming; los días libres ampliados y los días laborables compensados se descargan en línea y se guardan en caché (integrado 2025–2027).',
+    holidayHint: 'Los días festivos legales se calculan con el calendario lunar y Qingming; los días libres ampliados y los días laborables compensados se descargan en línea y se guardan en caché (integrado 2025–2027). En el modo CN, los fines de semana siguen en horario valle según la hora de Pekín, aunque sean laborables.',
     holidayAutoUpdate: 'Actualizar automáticamente el calendario de festivos (en línea)',
     holidayUpdateUrl: 'Fuente de actualización',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vacío = espejos integrados)',
@@ -1069,7 +1070,7 @@ const it = {
     weekdaySun: 'Do',
     holidayTitle: 'Festività legali',
     holidayCnToggle: 'Segui le festività legali cinesi',
-    holidayHint: 'Le festività legali sono calcolate dal calendario lunare e da Qingming; i giorni liberi estesi e i giorni lavorativi recuperati vengono scaricati online e memorizzati (integrato 2025–2027).',
+    holidayHint: 'Le festività legali sono calcolate dal calendario lunare e da Qingming; i giorni liberi estesi e i giorni lavorativi recuperati vengono scaricati online e memorizzati (integrato 2025–2027). In modalità CN, i fine settimana restano fuori punta secondo l’ora di Pechino, anche se lavorativi.',
     holidayAutoUpdate: 'Aggiorna automaticamente il calendario festivo (online)',
     holidayUpdateUrl: 'Sorgente di aggiornamento',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vuoto = mirror integrati)',
@@ -1155,7 +1156,7 @@ const pt = {
     weekdaySun: 'Dom',
     holidayTitle: 'Feriados legais',
     holidayCnToggle: 'Seguir feriados legais da China',
-    holidayHint: 'Os feriados legais são calculados pelo calendário lunar e Qingming; os dias livres estendidos e os dias úteis compensados são obtidos online e armazenados em cache (integrado 2025–2027).',
+    holidayHint: 'Os feriados legais são calculados pelo calendário lunar e Qingming; os dias livres estendidos e os dias úteis compensados são obtidos online e armazenados em cache (integrado 2025–2027). No modo CN, os fins de semana continuam fora de pico pelo horário de Pequim, mesmo com compensação de trabalho.',
     holidayAutoUpdate: 'Atualizar automaticamente o calendário de feriados (online)',
     holidayUpdateUrl: 'Fonte de atualização',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vazio = espelhos integrados)',
@@ -1241,7 +1242,7 @@ const ja = {
     weekdaySun: '日',
     holidayTitle: '法定休日',
     holidayCnToggle: '中国の法定休日・振替出勤に従う',
-    holidayHint: '法定休日は旧暦と清明の計算で求め、連休・振替出勤日はオンラインで更新してキャッシュします（内蔵 2025–2027）。',
+    holidayHint: '法定休日は旧暦と清明の計算で求め、連休・振替出勤日はオンラインで更新してキャッシュします（内蔵 2025–2027）。CNモードでは、振替出勤日でも北京時間の土日は終日オフピークです。',
     holidayAutoUpdate: '休日日程を自動更新（オンライン）',
     holidayUpdateUrl: '更新元',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json（空欄で内蔵ソース）',
@@ -1327,7 +1328,7 @@ const ko = {
     weekdaySun: '일',
     holidayTitle: '법정 공휴일',
     holidayCnToggle: '중국 법정 공휴일·조정 근무일 따르기',
-    holidayHint: '법정 공휴일은 음력과 청명 절기로 계산하고, 연휴·조정 근무일은 온라인으로 갱신해 캐시합니다(내장 2025–2027).',
+    holidayHint: '법정 공휴일은 음력과 청명 절기로 계산하고, 연휴·조정 근무일은 온라인으로 갱신해 캐시합니다(내장 2025–2027). CN 모드에서는 보충 근무일이라도 베이징 시간 기준 주말은 종일 비혼잡 시간입니다.',
     holidayAutoUpdate: '공휴일 일정 자동 업데이트(온라인)',
     holidayUpdateUrl: '업데이트 소스',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json (비우면 내장 소스)',
@@ -1413,7 +1414,7 @@ const zhTW = {
     weekdaySun: '日',
     holidayTitle: '法定節假日',
     holidayCnToggle: '依中國法定節假日與調休',
-    holidayHint: '法定節假日按農曆與清明節氣計算；放假調休與補班日聯網更新並快取（內建 2025–2027）。',
+    holidayHint: '法定節假日按農曆與清明節氣計算；放假調休與補班日聯網更新並快取（內建 2025–2027）。啟用中國節假日規則時，按北京時間判定；週末即使補班也不自動暫停。',
     holidayAutoUpdate: '自動更新節假日安排（聯網）',
     holidayUpdateUrl: '更新來源',
     holidayUpdateUrlPlaceholder: 'https://…/{year}.json（留空用內建來源）',

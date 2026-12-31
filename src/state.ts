@@ -14,7 +14,7 @@
  * (it imports core.js) for the unit tests.
  */
 
-import { wallClock, windowMatchesAt, nextPause, dowNum } from './core.js'
+import { wallClock, wallToUTC, parseHHMM, windowMatchesAt, nextPause, dowNum } from './core.js'
 import type { TimeWindow } from './core.js'
 import { classifyDay, dateKey } from './holidays.js'
 import type { WallClock } from './core.js'
@@ -33,8 +33,8 @@ export interface StateInput {
   warnMinutes: number
   windows: TimeWindow[]
   /** Global weekday switch (ISO 1-7): saving only applies on these days.
-   * Empty/absent = every day. Composed with each window's own `days` field
-   * (both must match for a window to apply). */
+   * Empty = no ordinary active days; absent = every day. Composed with each
+   * window's own `days` field (both must match for an ordinary day). */
   activeDays?: number[]
   /** Built-in holiday calendar: 'none' or 'CN' (China statutory holidays +
    * adjusted workdays, 2025-2027). Custom date lists override it. */
@@ -58,35 +58,39 @@ export function windowKey(w: TimeWindow, tz: string): string {
   return w.pauseAt + '|' + w.resumeAt + '|' + (w.timezone || tz)
 }
 
+const CN_BILLING_TZ = 'Asia/Shanghai'
+
+/** A single date gate for both active windows and upcoming window starts. */
+function pauseDayPolicy(day: WallClock, billingDay: WallClock, input: StateInput): 'holiday-off' | 'weekday-off' | 'custom-workday' | 'ordinary' {
+  const info = classifyDay(dateKey(day), input, dateKey(billingDay))
+  if (info.kind === 'holiday') return 'holiday-off'
+  if (info.kind === 'workday' && info.source === 'custom') return 'custom-workday'
+  // DeepSeek charges off-peak all weekend, including government makeup days.
+  if (input.holidayCalendar === 'CN' && (billingDay.weekday === 0 || billingDay.weekday === 6)) return 'weekday-off'
+  if (input.activeDays && !input.activeDays.includes(dowNum(day.weekday))) return 'weekday-off'
+  return 'ordinary'
+}
+
 /**
  * Decide the raw plugin state at `now`.
  *
- * Order: disabled → NORMAL; today (in the configured timezone) not in the
- * global weekday switch → NORMAL; inside a window → PAUSED (unless that
+ * Order: disabled or date excluded by the calendar/weekday policy → NORMAL;
+ * inside a window → PAUSED (unless that
  * window is ended via end-this-save-mode → NORMAL); an upcoming window within
  * warnMinutes → WARN; otherwise NORMAL. Pure — reads only `input`.
  */
 export function computeRawState(now: Date, input: StateInput): RawState {
-  const { enabled, timezone, warnMinutes, windows, activeDays, endWindowUntil, endWindowKey } = input
+  const { enabled, timezone, warnMinutes, windows, endWindowUntil, endWindowKey } = input
   if (!enabled) return { name: 'NORMAL', reason: 'disabled' }
   const todayClock = wallClock(timezone, now)
-  const todayKind = classifyDay(dateKey(todayClock), input).kind
-  // Statutory holiday (built-in CN calendar or a custom date): no saving all
-  // day, regardless of the weekday switch / window days.
-  if (todayKind === 'holiday') {
-    return { name: 'NORMAL', reason: 'holiday-off' }
-  }
-  // Global weekday switch (v1.4.4): weekends off-peak all day → no saving
-  // unless the day is checked. Empty array = no active day = never pause;
-  // absent/undefined = every day applies. Uses the CONFIG timezone's today.
-  // An adjusted workday (调休上班日) overrides the weekday switch.
-  const workdayOverride = todayKind === 'workday'
-  if (!workdayOverride && activeDays && !activeDays.includes(dowNum(todayClock.weekday))) {
-    return { name: 'NORMAL', reason: 'weekday-off' }
-  }
+  const useCnBilling = input.holidayCalendar === 'CN'
+  const billingTz = useCnBilling ? CN_BILLING_TZ : timezone
+  const billingToday = billingTz === timezone ? todayClock : wallClock(billingTz, now)
+  const todayPolicy = pauseDayPolicy(todayClock, billingToday, input)
+  if (todayPolicy === 'holiday-off' || todayPolicy === 'weekday-off') return { name: 'NORMAL', reason: todayPolicy }
   for (const w of windows) {
     const tz = w.timezone || timezone
-    if (windowMatchesAt(w, wallClock(tz, now), workdayOverride)) {
+    if (windowMatchesAt(w, tz === timezone ? todayClock : wallClock(tz, now), todayPolicy === 'custom-workday')) {
       // "End this save mode" only affects the exact window it was applied to —
       // a stale endWindowUntil must not suppress later windows.
       if (endWindowUntil > now.getTime() && endWindowKey === windowKey(w, tz)) return { name: 'NORMAL', reason: 'ended', window: w }
@@ -96,17 +100,23 @@ export function computeRawState(now: Date, input: StateInput): RawState {
   let nearest: { delta: number; window: TimeWindow } | null = null
   for (const w of windows) {
     const tz = w.timezone || timezone
-    const wc = wallClock(tz, now)
+    const wc = tz === timezone ? todayClock : wallClock(tz, now)
+    const pauseMinute = parseHHMM(w.pauseAt)
+    if (pauseMinute === null) continue
     const np = nextPause(w, tz, wc, (day: WallClock) => {
-      const kind = classifyDay(dateKey(day), input).kind
-      if (kind === 'holiday') return false
-      // Adjusted workdays ignore both the global weekday switch and the
-      // window's own 'days' filter.
-      if (kind === 'workday') return true
-      if (activeDays && !activeDays.includes(dowNum(day.weekday))) return false
-      if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday))) return false
-      return true
-    })
+      let scheduleDay = day
+      let billingDay = day
+      // Keep window-local look-ahead when the official calendar is disabled.
+      if (useCnBilling && (tz !== timezone || tz !== billingTz)) {
+        // A start in a window's timezone can fall on the next Beijing date.
+        const at = new Date(wallToUTC(tz, day.y, day.mo, day.d, pauseMinute))
+        scheduleDay = tz === timezone ? day : wallClock(timezone, at)
+        billingDay = tz === billingTz ? day : billingTz === timezone ? scheduleDay : wallClock(billingTz, at)
+      }
+      const policy = pauseDayPolicy(scheduleDay, billingDay, input)
+      if (policy === 'custom-workday') return true
+      return policy === 'ordinary' && (!w.days?.length || w.days.includes(dowNum(day.weekday)))
+    }, warnMinutes)
     if (!np) continue
     const delta = np.dayOffset * 1440 + np.minutes - wc.minutes
     if (nearest === null || delta < nearest.delta) nearest = { delta, window: w }

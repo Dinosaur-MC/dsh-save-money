@@ -90,7 +90,7 @@ function parseHHMM(s) {
 function dowNum(wd) { return wd === 0 ? 7 : wd; }
 /**
  * True when the window is active at the given wall-clock time. `ignoreDays`
- * lets a statutory adjusted workday (调休上班日) override the weekly filter.
+ * lets an explicit custom workday override the weekly filter.
  */
 function windowMatchesAt(w, wc, ignoreDays) {
     if (!ignoreDays && w.days && w.days.length && !w.days.includes(dowNum(wc.weekday)))
@@ -108,12 +108,18 @@ function windowMatchesAt(w, wc, ignoreDays) {
  * `dayAllowed` (optional) decides whether a future date may run the window;
  * the caller uses it for the global weekday switch, holidays and adjusted
  * workdays. Without it only the window's own `days` filter applies.
+ * `maxMinutesAhead` skips candidates too far away before classifying dates.
  */
-function nextPause(w, tz, wc, dayAllowed) {
+function nextPause(w, tz, wc, dayAllowed, maxMinutesAhead = Infinity) {
     const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt);
     if (p === null || r === null || p === r)
         return null;
     for (let off = 0; off <= 60; off++) {
+        const delta = off * 1440 + p - wc.minutes;
+        if (delta <= 0)
+            continue;
+        if (delta > maxMinutesAhead)
+            return null;
         const d = new Date(Date.UTC(wc.y, wc.mo - 1, wc.d + off));
         const day = {
             y: d.getUTCFullYear(),
@@ -127,11 +133,6 @@ function nextPause(w, tz, wc, dayAllowed) {
                 continue;
         }
         else if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday))) {
-            continue;
-        }
-        if (off === 0) {
-            if (p > wc.minutes)
-                return { dayOffset: 0, minutes: p };
             continue;
         }
         return { dayOffset: off, minutes: p };
@@ -543,13 +544,14 @@ function statutoryHolidaysForYear(year) {
 /**
  * Classify one YYYY-MM-DD date. Precedence: custom holidays, custom workdays,
  * built-in CN calendar (when holidayCalendar === 'CN'), then normal weekday
- * handling by the caller.
+ * handling by the caller. The official date may differ from the configured-zone
+ * date used for custom overrides.
  */
-function classifyDay(date, input) {
-    if (Array.isArray(input.customHolidays) && input.customHolidays.includes(date)) {
+function classifyDay(customDate, input, date = customDate) {
+    if (Array.isArray(input.customHolidays) && input.customHolidays.includes(customDate)) {
         return { kind: 'holiday', name: '自定义节假日', source: 'custom' };
     }
-    if (Array.isArray(input.customWorkdays) && input.customWorkdays.includes(date)) {
+    if (Array.isArray(input.customWorkdays) && input.customWorkdays.includes(customDate)) {
         return { kind: 'workday', name: '自定义调休上班日', source: 'custom' };
     }
     if (input.holidayCalendar === 'CN') {
@@ -1945,36 +1947,43 @@ function createConfig(initialRaw, deps) {
 function windowKey(w, tz) {
     return w.pauseAt + '|' + w.resumeAt + '|' + (w.timezone || tz);
 }
+const CN_BILLING_TZ = 'Asia/Shanghai';
+/** A single date gate for both active windows and upcoming window starts. */
+function pauseDayPolicy(day, billingDay, input) {
+    const info = classifyDay(dateKey(day), input, dateKey(billingDay));
+    if (info.kind === 'holiday')
+        return 'holiday-off';
+    if (info.kind === 'workday' && info.source === 'custom')
+        return 'custom-workday';
+    // DeepSeek charges off-peak all weekend, including government makeup days.
+    if (input.holidayCalendar === 'CN' && (billingDay.weekday === 0 || billingDay.weekday === 6))
+        return 'weekday-off';
+    if (input.activeDays && !input.activeDays.includes(dowNum(day.weekday)))
+        return 'weekday-off';
+    return 'ordinary';
+}
 /**
  * Decide the raw plugin state at `now`.
  *
- * Order: disabled → NORMAL; today (in the configured timezone) not in the
- * global weekday switch → NORMAL; inside a window → PAUSED (unless that
+ * Order: disabled or date excluded by the calendar/weekday policy → NORMAL;
+ * inside a window → PAUSED (unless that
  * window is ended via end-this-save-mode → NORMAL); an upcoming window within
  * warnMinutes → WARN; otherwise NORMAL. Pure — reads only `input`.
  */
 function computeRawState(now, input) {
-    const { enabled, timezone, warnMinutes, windows, activeDays, endWindowUntil, endWindowKey } = input;
+    const { enabled, timezone, warnMinutes, windows, endWindowUntil, endWindowKey } = input;
     if (!enabled)
         return { name: 'NORMAL', reason: 'disabled' };
     const todayClock = wallClock(timezone, now);
-    const todayKind = classifyDay(dateKey(todayClock), input).kind;
-    // Statutory holiday (built-in CN calendar or a custom date): no saving all
-    // day, regardless of the weekday switch / window days.
-    if (todayKind === 'holiday') {
-        return { name: 'NORMAL', reason: 'holiday-off' };
-    }
-    // Global weekday switch (v1.4.4): weekends off-peak all day → no saving
-    // unless the day is checked. Empty array = no active day = never pause;
-    // absent/undefined = every day applies. Uses the CONFIG timezone's today.
-    // An adjusted workday (调休上班日) overrides the weekday switch.
-    const workdayOverride = todayKind === 'workday';
-    if (!workdayOverride && activeDays && !activeDays.includes(dowNum(todayClock.weekday))) {
-        return { name: 'NORMAL', reason: 'weekday-off' };
-    }
+    const useCnBilling = input.holidayCalendar === 'CN';
+    const billingTz = useCnBilling ? CN_BILLING_TZ : timezone;
+    const billingToday = billingTz === timezone ? todayClock : wallClock(billingTz, now);
+    const todayPolicy = pauseDayPolicy(todayClock, billingToday, input);
+    if (todayPolicy === 'holiday-off' || todayPolicy === 'weekday-off')
+        return { name: 'NORMAL', reason: todayPolicy };
     for (const w of windows) {
         const tz = w.timezone || timezone;
-        if (windowMatchesAt(w, wallClock(tz, now), workdayOverride)) {
+        if (windowMatchesAt(w, tz === timezone ? todayClock : wallClock(tz, now), todayPolicy === 'custom-workday')) {
             // "End this save mode" only affects the exact window it was applied to —
             // a stale endWindowUntil must not suppress later windows.
             if (endWindowUntil > now.getTime() && endWindowKey === windowKey(w, tz))
@@ -1985,21 +1994,25 @@ function computeRawState(now, input) {
     let nearest = null;
     for (const w of windows) {
         const tz = w.timezone || timezone;
-        const wc = wallClock(tz, now);
+        const wc = tz === timezone ? todayClock : wallClock(tz, now);
+        const pauseMinute = parseHHMM(w.pauseAt);
+        if (pauseMinute === null)
+            continue;
         const np = nextPause(w, tz, wc, (day) => {
-            const kind = classifyDay(dateKey(day), input).kind;
-            if (kind === 'holiday')
-                return false;
-            // Adjusted workdays ignore both the global weekday switch and the
-            // window's own 'days' filter.
-            if (kind === 'workday')
+            let scheduleDay = day;
+            let billingDay = day;
+            // Keep window-local look-ahead when the official calendar is disabled.
+            if (useCnBilling && (tz !== timezone || tz !== billingTz)) {
+                // A start in a window's timezone can fall on the next Beijing date.
+                const at = new Date(wallToUTC(tz, day.y, day.mo, day.d, pauseMinute));
+                scheduleDay = tz === timezone ? day : wallClock(timezone, at);
+                billingDay = tz === billingTz ? day : billingTz === timezone ? scheduleDay : wallClock(billingTz, at);
+            }
+            const policy = pauseDayPolicy(scheduleDay, billingDay, input);
+            if (policy === 'custom-workday')
                 return true;
-            if (activeDays && !activeDays.includes(dowNum(day.weekday)))
-                return false;
-            if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday)))
-                return false;
-            return true;
-        });
+            return policy === 'ordinary' && (!w.days?.length || w.days.includes(dowNum(day.weekday)));
+        }, warnMinutes);
         if (!np)
             continue;
         const delta = np.dayOffset * 1440 + np.minutes - wc.minutes;
@@ -2626,7 +2639,7 @@ function createToolRegistrar(deps) {
         },
         {
             name: 'save_money_configure',
-            description: 'Set the save-money plugin configuration. Partial patch: enabled (bool), timezone (IANA name), warnMinutes (number), reconcileOnStart (bool), lang (auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko), showBalance (bool, shows the DeepSeek account balance in the header; off by default), activeDays (array of ISO weekday ints 1-7, may be empty = never pause; default [1,2,3,4,5] Mon-Fri), holidayCalendar ("none"|"CN", default "CN": skip China statutory holidays and treat adjusted workdays as working days), customHolidays (array of YYYY-MM-DD dates skipped regardless of weekday; overrides other sources), customWorkdays (array of YYYY-MM-DD dates treated as working days, ignoring activeDays and per-window days), holidayAutoUpdate (bool, default true: fetch the yearly official holiday schedule online and cache it; falls back to built-in 2025-2027 + mathematically computed statutory festival days), holidayUpdateUrl (optional http(s) URL template with {year} for a holiday-cn-style JSON dataset; empty = built-in mirrors), modelApply (object of booleans: official-flash / official-pro / official-vision / other-flash / other-pro / other-vision — official = the DeepSeek official API, other = every non-official provider (opencode, relays, ...); checked = pause this model tier inside windows, unchecked = exempt), windows (array of {pauseAt, resumeAt, days?, timezone?}, HH:mm wall-clock in the window timezone). Validates and persists to the active profile patch through DSH configEditor (returns ok:false when the editor/row is unavailable). Returns the applied config.',
+            description: 'Set the save-money plugin configuration. Partial patch: enabled (bool), timezone (IANA name), warnMinutes (number), reconcileOnStart (bool), lang (auto/zh/zh-TW/en/de/fr/es/it/pt/ja/ko), showBalance (bool, shows the DeepSeek account balance in the header; off by default), activeDays (array of ISO weekday ints 1-7, empty leaves only explicit custom workdays eligible; default [1,2,3,4,5] Mon-Fri), holidayCalendar ("none"|"CN", default "CN": skip China statutory holidays and all weekends, including weekend makeup workdays, in Beijing time), customHolidays (array of YYYY-MM-DD dates skipped regardless of weekday; overrides other sources), customWorkdays (array of YYYY-MM-DD dates that explicitly override the automatic holiday policy, activeDays and per-window days), holidayAutoUpdate (bool, default true: fetch the yearly official holiday schedule online and cache it; falls back to built-in 2025-2027 + mathematically computed statutory festival days), holidayUpdateUrl (optional http(s) URL template with {year} for a holiday-cn-style JSON dataset; empty = built-in mirrors), modelApply (object of booleans: official-flash / official-pro / official-vision / other-flash / other-pro / other-vision — official = the DeepSeek official API, other = every non-official provider (opencode, relays, ...); checked = pause this model tier inside windows, unchecked = exempt), windows (array of {pauseAt, resumeAt, days?, timezone?}, HH:mm wall-clock in the window timezone). Validates and persists to the active profile patch through DSH configEditor (returns ok:false when the editor/row is unavailable). Returns the applied config.',
             parameters: {
                 type: 'object',
                 properties: {

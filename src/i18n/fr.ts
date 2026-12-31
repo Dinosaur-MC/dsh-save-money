@@ -62,7 +62,7 @@ modelApplyHint: 'Les modèles non reconnus ou non listés (ex. autres tiers) son
   weekdaySun: 'Di',
   holidayTitle: 'Jours fériés légaux',
   holidayCnToggle: 'Suivre les jours fériés légaux chinois',
-  holidayHint: 'Les jours fériés légaux sont calculés à partir du calendrier lunaire et de Qingming ; les jours de repos prolongés et les jours travaillés reportés sont récupérés en ligne et mis en cache (intégré 2025–2027).',
+  holidayHint: 'Les jours fériés légaux sont calculés à partir du calendrier lunaire et de Qingming ; les jours de repos prolongés et les jours travaillés reportés sont récupérés en ligne et mis en cache (intégré 2025–2027). En mode CN, les week-ends restent en heures creuses à l’heure de Pékin, même s’ils sont travaillés.',
   holidayAutoUpdate: 'Mettre à jour le calendrier des jours fériés (en ligne)',
   holidayUpdateUrl: 'Source de mise à jour',
   holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vide = miroirs intégrés)',

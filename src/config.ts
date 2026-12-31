@@ -42,7 +42,7 @@ export interface SaveMoneyConfig {
    * pricing rule, so no window pauses on Sat/Sun). */
   activeDays: number[]
   /** Built-in statutory holiday calendar: 'none' or 'CN'. 'CN' skips China
-   * statutory holidays and treats adjusted workdays as working days. */
+   * statutory holidays and weekends (including makeup workdays) in Beijing time. */
   holidayCalendar: HolidayCalendar
   /** Extra holiday dates (YYYY-MM-DD): skip saving on these days. */
   customHolidays: string[]

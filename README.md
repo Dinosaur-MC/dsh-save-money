@@ -11,7 +11,7 @@ English | [简体中文](./README.zh.md)
 ## Highlights
 
 - **Scheduling that keeps work safe** — multiple pause/resume windows, midnight crossing, per-window weekday filters and IANA timezones. At pause time running tasks are frozen with progress preserved; nothing is interrupted.
-- **China statutory holidays built in** — statutory festival dates are computed for 2025–2099 from Chinese lunar dates and the Qingming solar term, and yearly extended days off + adjusted weekend workdays (调休上班日) are synced from official notices. Custom dates always take precedence; a built-in 2025–2027 seed remains as fallback. Statutory holidays never pause; adjusted workdays count as working days.
+- **China statutory holidays built in** — statutory festival dates are computed for 2025–2099 from Chinese lunar dates and the Qingming solar term, and yearly extended days off + adjusted weekend workdays (调休上班日) are synced from official notices. Custom dates always take precedence; a built-in 2025–2027 seed remains as fallback. Beijing public holidays and weekends, including weekend makeup workdays, are off-peak all day.
 - **Model-tier control** — two groups, **Official API** (DeepSeek) and **Other API** (all non-official providers), each with **flash / pro / vision** switches. Checked = paused during windows; unchecked = exempt. Models without a tier marker are always exempt.
 - **One-click preset, one-shot escape** — add the DeepSeek peak windows (08:58–12:02 and 13:58–18:02, with a 2-minute boundary margin) in one click. **End this save mode** ends only the current window; the persistent Enable switch and future windows are untouched.
 - **Optional balance + spend insights** — show your official DeepSeek balance, hover for 10-minute / 1-hour / 24-hour spend, and click for the last-8-hours bar chart. History is persisted per API-key fingerprint; external spend and top-ups are labelled clearly.
@@ -135,10 +135,10 @@ Every runtime setting is declared volatile and is accepted by `save_money_config
 | `lang` | `auto` | UI language: `auto`, `zh`, `zh-TW`, `en`, `de`, `fr`, `es`, `it`, `pt`, `ja`, `ko`. |
 | `showBalance` | `false` | Show the official DeepSeek account balance in the session header and sample spend history. |
 | `modelApply` | official tiers `true`, other tiers `false` | Map of `official-flash`, `official-pro`, `official-vision`, `other-flash`, `other-pro`, `other-vision`. Checked = pause that tier inside windows. |
-| `activeDays` | `[1,2,3,4,5]` | Global weekday switch (ISO 1–7). Empty array = never pause. Composed with each window's `days` (both must match). |
-| `holidayCalendar` | `"CN"` | `"CN"` follows China statutory holidays and adjusted workdays; `"none"` disables holiday handling. |
+| `activeDays` | `[1,2,3,4,5]` | Global weekday switch (ISO 1–7). An empty array excludes ordinary days, but not explicit custom workdays. Composed with each window's `days` (both must match). |
+| `holidayCalendar` | `"CN"` | `"CN"` skips Chinese statutory holidays and weekends (including makeup workdays) in Beijing time; `"none"` disables this automatic rule. |
 | `customHolidays` | `[]` | Extra `YYYY-MM-DD` days off; they never pause and override other sources. |
-| `customWorkdays` | `[]` | Extra `YYYY-MM-DD` working days; override `activeDays` and per-window `days`. |
+| `customWorkdays` | `[]` | Explicit `YYYY-MM-DD` workdays; override the automatic holiday rule, `activeDays` and per-window `days`. |
 | `holidayAutoUpdate` | `true` | Download the yearly official holiday schedule and cache it. |
 | `holidayUpdateUrl` | `""` | Optional http(s) URL template using `{year}` for holiday-cn-style JSON; empty uses built-in mirrors. A URL without `{year}` is only used for the current year. |
 
@@ -150,7 +150,7 @@ With `holidayCalendar: "CN"` (default):
 
 - **Computed festivals** for 2025–2099: New Year's Day, Spring Festival Eve + lunar 1/1–1/3, Qingming, Labour Day (May 1–2), Dragon Boat (lunar 5/5), Mid-Autumn (lunar 8/15), National Day (Oct 1–3).
 - **Precedence**, highest first: custom dates > downloaded official schedule > built-in 2025–2027 seed > computed festival days.
-- Statutory holidays **never pause**, even on checked weekdays or a window that includes that day (state reason `holiday-off`). **Adjusted workdays** (调休上班日) count as working days and override both `activeDays` and per-window `days`.
+- Under [DeepSeek’s peak pricing rules](https://api-docs.deepseek.com/zh-cn/quick_start/pricing), holidays and weekends (**including makeup workdays**) are off-peak all day in Beijing time. They do not automatically pause or warn, even if the weekday is selected. User-configured window times and timezones remain unchanged.
 - Custom dates override everything; custom holidays win over custom workdays if the same date appears in both (validation rejects such duplicates anyway).
 
 Online schedule sync (`holidayAutoUpdate`, default on):

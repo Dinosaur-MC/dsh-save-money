@@ -62,7 +62,7 @@ modelApplyHint: '识别失败或未列出的模型（如其他第三方）一律
   weekdaySun: '日',
   holidayTitle: '法定节假日',
   holidayCnToggle: '按中国法定节假日与调休',
-  holidayHint: '法定节假日按农历与清明节气计算；放假调休与补班日联网更新并缓存（内置 2025–2027）。',
+  holidayHint: '法定节假日按农历与清明节气计算；放假调休与补班日联网更新并缓存（内置 2025–2027）。启用中国节假日规则时，按北京时间判定；周末即使补班也不自动暂停。',
   holidayAutoUpdate: '自动更新节假日安排（联网）',
   holidayUpdateUrl: '更新源',
   holidayUpdateUrlPlaceholder: 'https://…/{year}.json（留空用内置源）',

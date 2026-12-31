@@ -62,7 +62,7 @@ modelApplyHint: 'Models not recognized or not listed (e.g. other third parties) 
   weekdaySun: 'Su',
   holidayTitle: 'Statutory holidays',
   holidayCnToggle: 'Follow China statutory holidays',
-  holidayHint: 'Statutory festival days are computed from the lunar calendar and Qingming; extended days off and adjusted workdays are fetched online and cached (built-in 2025–2027).',
+  holidayHint: 'Statutory festival days are computed from the lunar calendar and Qingming; extended days off and adjusted workdays are fetched online and cached (built-in 2025–2027). In CN mode, Beijing weekends remain off-peak, including makeup workdays.',
   holidayAutoUpdate: 'Auto-update holiday schedule (online)',
   holidayUpdateUrl: 'Update source',
   holidayUpdateUrlPlaceholder: 'https://…/{year}.json (blank = built-in mirrors)',

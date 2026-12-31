@@ -4,6 +4,12 @@
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/),版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- 默认中国节假日模式按北京时间跳过法定节假日和周末（包括周末补班）的自动暂停及预警。保留自定义日期优先级，不改变暂停窗口设置。
+
 ## [1.7.0] — 2026-12-30
 
 ### 新增

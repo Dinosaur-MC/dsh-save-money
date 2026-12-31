@@ -4,6 +4,12 @@ All notable changes to **dsh-save-money**, described by what you get and how you
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The default China calendar skips automatic pauses and warnings on Beijing public holidays and weekends, including weekend makeup workdays. Explicit custom dates and configured pause windows retain their behavior.
+
 ## [1.7.0] — 2026-12-30
 
 ### Added

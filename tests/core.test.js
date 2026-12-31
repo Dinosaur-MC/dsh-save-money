@@ -74,6 +74,18 @@ test('nextPause: reports today or the next day offset', () => {
   assert.equal(nextPause(w, 'Asia/Shanghai', afternoon).dayOffset, 1)
 })
 
+test('nextPause: does not evaluate dates outside the warning horizon', () => {
+  const w = { pauseAt: '09:00', resumeAt: '12:00' }
+  const at = wallClock('Asia/Shanghai', new Date('2027-05-07T00:58:00Z'))
+  const checked = []
+  const hit = nextPause(w, 'Asia/Shanghai', at, (day) => {
+    checked.push(day.d)
+    return day.d !== 7
+  }, 5)
+  assert.equal(hit, null)
+  assert.deepEqual(checked, [7])
+})
+
 // --- wallToUTC --------------------------------------------------------------
 
 test('wallToUTC: Beijing 09:00 equals UTC 01:00', () => {

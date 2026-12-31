@@ -62,7 +62,7 @@ modelApplyHint: 'Nicht erkannte oder nicht aufgeführte Modelle (z. B. andere Dr
   weekdaySun: 'So',
   holidayTitle: 'Gesetzliche Feiertage',
   holidayCnToggle: 'Chinesischen gesetzlichen Feiertagen folgen',
-  holidayHint: 'Gesetzliche Feiertage werden aus dem Mondkalender und Qingming berechnet; verlängerte freie Tage und verschobene Arbeitstage werden online geladen und zwischengespeichert (eingebaut 2025–2027).',
+  holidayHint: 'Gesetzliche Feiertage werden aus dem Mondkalender und Qingming berechnet; verlängerte freie Tage und verschobene Arbeitstage werden online geladen und zwischengespeichert (eingebaut 2025–2027). Im CN-Modus bleiben Wochenenden nach Pekinger Zeit auch bei nachgeholter Arbeit in der Nebenzeit.',
   holidayAutoUpdate: 'Feiertagsplan automatisch aktualisieren (online)',
   holidayUpdateUrl: 'Update-Quelle',
   holidayUpdateUrlPlaceholder: 'https://…/{year}.json (leer = eingebaute Quellen)',

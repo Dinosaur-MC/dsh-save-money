@@ -62,7 +62,7 @@ modelApplyHint: '인식되지 않거나 목록에 없는 모델(예: 기타 제3
   weekdaySun: '일',
   holidayTitle: '법정 공휴일',
   holidayCnToggle: '중국 법정 공휴일·조정 근무일 따르기',
-  holidayHint: '법정 공휴일은 음력과 청명 절기로 계산하고, 연휴·조정 근무일은 온라인으로 갱신해 캐시합니다(내장 2025–2027).',
+  holidayHint: '법정 공휴일은 음력과 청명 절기로 계산하고, 연휴·조정 근무일은 온라인으로 갱신해 캐시합니다(내장 2025–2027). CN 모드에서는 보충 근무일이라도 베이징 시간 기준 주말은 종일 비혼잡 시간입니다.',
   holidayAutoUpdate: '공휴일 일정 자동 업데이트(온라인)',
   holidayUpdateUrl: '업데이트 소스',
   holidayUpdateUrlPlaceholder: 'https://…/{year}.json (비우면 내장 소스)',

@@ -62,7 +62,7 @@ modelApplyHint: 'I modelli non riconosciuti o non elencati (es. altri terzi) son
   weekdaySun: 'Do',
   holidayTitle: 'Festività legali',
   holidayCnToggle: 'Segui le festività legali cinesi',
-  holidayHint: 'Le festività legali sono calcolate dal calendario lunare e da Qingming; i giorni liberi estesi e i giorni lavorativi recuperati vengono scaricati online e memorizzati (integrato 2025–2027).',
+  holidayHint: 'Le festività legali sono calcolate dal calendario lunare e da Qingming; i giorni liberi estesi e i giorni lavorativi recuperati vengono scaricati online e memorizzati (integrato 2025–2027). In modalità CN, i fine settimana restano fuori punta secondo l’ora di Pechino, anche se lavorativi.',
   holidayAutoUpdate: 'Aggiorna automaticamente il calendario festivo (online)',
   holidayUpdateUrl: 'Sorgente di aggiornamento',
   holidayUpdateUrlPlaceholder: 'https://…/{year}.json (vuoto = mirror integrati)',

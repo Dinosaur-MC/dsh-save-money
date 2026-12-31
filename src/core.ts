@@ -56,7 +56,7 @@ export function dowNum(wd: number): number { return wd === 0 ? 7 : wd }
 
 /**
  * True when the window is active at the given wall-clock time. `ignoreDays`
- * lets a statutory adjusted workday (调休上班日) override the weekly filter.
+ * lets an explicit custom workday override the weekly filter.
  */
 export function windowMatchesAt(w: TimeWindow, wc: WallClock, ignoreDays?: boolean): boolean {
   if (!ignoreDays && w.days && w.days.length && !w.days.includes(dowNum(wc.weekday))) return false
@@ -72,11 +72,15 @@ export function windowMatchesAt(w: TimeWindow, wc: WallClock, ignoreDays?: boole
  * `dayAllowed` (optional) decides whether a future date may run the window;
  * the caller uses it for the global weekday switch, holidays and adjusted
  * workdays. Without it only the window's own `days` filter applies.
+ * `maxMinutesAhead` skips candidates too far away before classifying dates.
  */
-export function nextPause(w: TimeWindow, tz: string, wc: WallClock, dayAllowed?: (day: WallClock) => boolean): NextPause | null {
+export function nextPause(w: TimeWindow, tz: string, wc: WallClock, dayAllowed?: (day: WallClock) => boolean, maxMinutesAhead = Infinity): NextPause | null {
   const p = parseHHMM(w.pauseAt), r = parseHHMM(w.resumeAt)
   if (p === null || r === null || p === r) return null
   for (let off = 0; off <= 60; off++) {
+    const delta = off * 1440 + p - wc.minutes
+    if (delta <= 0) continue
+    if (delta > maxMinutesAhead) return null
     const d = new Date(Date.UTC(wc.y, wc.mo - 1, wc.d + off))
     const day: WallClock = {
       y: d.getUTCFullYear(),
@@ -88,10 +92,6 @@ export function nextPause(w: TimeWindow, tz: string, wc: WallClock, dayAllowed?:
     if (dayAllowed) {
       if (!dayAllowed(day)) continue
     } else if (w.days && w.days.length && !w.days.includes(dowNum(day.weekday))) {
-      continue
-    }
-    if (off === 0) {
-      if (p > wc.minutes) return { dayOffset: 0, minutes: p }
       continue
     }
     return { dayOffset: off, minutes: p }

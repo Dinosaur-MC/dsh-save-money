@@ -62,7 +62,7 @@ modelApplyHint: '認識できない・一覧にないモデル（他社など）
   weekdaySun: '日',
   holidayTitle: '法定休日',
   holidayCnToggle: '中国の法定休日・振替出勤に従う',
-  holidayHint: '法定休日は旧暦と清明の計算で求め、連休・振替出勤日はオンラインで更新してキャッシュします（内蔵 2025–2027）。',
+  holidayHint: '法定休日は旧暦と清明の計算で求め、連休・振替出勤日はオンラインで更新してキャッシュします（内蔵 2025–2027）。CNモードでは、振替出勤日でも北京時間の土日は終日オフピークです。',
   holidayAutoUpdate: '休日日程を自動更新（オンライン）',
   holidayUpdateUrl: '更新元',
   holidayUpdateUrlPlaceholder: 'https://…/{year}.json（空欄で内蔵ソース）',
